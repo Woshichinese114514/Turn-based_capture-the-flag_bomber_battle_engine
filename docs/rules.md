@@ -286,6 +286,10 @@ qfr run [OPTIONS]
 （互斥分旗、携带者避险、拦截敌方携带者、窄走廊 2-环换位），设计与实测见
 `crates/ai/src/raider.rs`。它同样必须遵守本节的三条纪律（可复现、不 panic、只看 `Observation`）。
 
+第五个内置 AI `vanguard` 同样不属于基线规格，是以 `raider` 为基线重构的新一代抢旗 AI
+（受威胁的旗占格不拾、空闲单位全员拦截、移动后同 tick 攻击、团队护送/支援等），
+设计与 A/B 数据见 `crates/ai/src/vanguard.rs` 与 `docs/ai-experiments-vanguard.md`。
+
 ## 14. 测试清单（必须覆盖）
 
 `mapgen`：
@@ -319,8 +323,9 @@ qfr run [OPTIONS]
 
 `ai`：
 
-17. 注册表：`register_all()` 含四个名字（三个基线 + `raider`）；`create` 未知名字返回 `None`；重名覆盖。
-18. 每个基线 AI 随机跑一整局（用 `sim::play`）不 panic、不产生「非法动作」事件（除设计允许的少数）、
+17. 注册表：`register_all()` 含五个名字（三个基线 + `raider` + `vanguard`）；`create` 未知名字返回 `None`；重名覆盖。
+18. 每个基线 AI 随机跑一整局（用 `sim::play`）不 panic、不产生「非法动作」事件（除设计允许的少数；
+    `vanguard` 因刻意提交「移动后同 tick 攻击」允许少量跨队竞态失败并有回归上限）、
     且同 `ai_seed` 两次运行结果一致。
 19. 反死循环：多种子跑整局，统计 A→B→A「横跳」次数，要求**多数种子**落在典型上限内、
     且任何种子不超过硬上限（判据与校准数字见 `crates/ai/src/greedy_flag.rs` 的常量文档）。

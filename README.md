@@ -18,13 +18,14 @@ crates/
   mapgen/     确定性地图生成（版本化 generate_vN），MAP_GEN_VERSION 在此
   sim/        规则实现：回合结算、移动冲突、攻击、炸弹、旗、复活、得分（无 AI、无 UI）
   ai/         TeamAi 特质、三个基线 AI（random / greedy_flag / defender）
-              与得分参照 AI raider + AiRegistry
+              + 得分参照 AI raider + 新一代抢旗 AI vanguard + AiRegistry
   scoring/    把 MatchResult 聚合成评分报告（胜率/分数占比/击杀比，默认权重见 docs/scoring.md）
   cli/        `qfr` 命令：种子模式、rayon 并行批量跑、回放导出、四件套写盘
 docs/
   rules.md          规则权威文档（含 §9 每 tick 结算顺序、§10 种子模式、§11 CLI 规范、§14 测试清单）
   internal-api.md   各 crate 的冻结接口签名
   ai-experiments.md 历次 AI 对抗实验、评测口径与失败原因
+  ai-experiments-vanguard.md 新一代 AI vanguard 的设计、逐步消融与配对验证
   replay-format.md  回放 JSONL 的行结构与 12 种事件字段
   scoring.md        评分公式与归一化
   webui-spec.md     Web UI 规格
@@ -32,6 +33,7 @@ tools/
   validate_replay.py  回放契约校验器（0 error 才算过）
   check_versions.py   manifest / summary / matches / 回放 init 四处版本号一致性
   analyze_ai.py       把一批 replays 汇总成 AI 行为指标（冲突/非法动作/横跳/停顿/掉虚空，按 AI 归因）
+  analyze_carrier.py  按 AI 名字统计拾旗/掉旗/得分/击杀，用于解释胜率来源
   bench_ai.py         A/B 评测：per-match 多地图 + 双向换槽位（胜率/平局/场均分）
   acceptance.sh       五关验收脚本（全量测试 → 批量对局 → 回放校验 → 版本一致性 → Web 无头取证）
   shot.js             无头取证工具（CDP：等 __QFR_READY__ → 断言 __QFR_STATUS__ → 截图）
@@ -59,6 +61,10 @@ scripts/cargo  cargo 包装脚本（把 CARGO_HOME 指到仓库内可写目录�
 # 3) 固定种子：指定种子跑 100 局
 ./scripts/cargo run -p cli --release -- run --matches 100 --seed-mode fixed \
     --seed 12345 --out out/fixed_100
+
+# 4) 构建后用 bench_ai 做泛化评测（当前最强 vanguard vs 上一代 raider）
+./scripts/cargo build --release -p cli
+python3 tools/bench_ai.py vanguard raider --matches 1000 --base-seed 910001
 ```
 
 `--teams` 只接受 2 或 3；`--ai` 重复给出即可（裸名字占用最小空闲槽）；未指定的槽位用 `random`。
@@ -177,7 +183,8 @@ cli 侧的集成测试在 `crates/cli/tests/`：`seed_modes.rs`（三种种子�
 ## AI 基线与已知限制
 
 三个基线 AI 的设计目标不同，**不是三个强度档位**，而是三种可对比的行为策略；
-`raider` 是基线之外的得分参照实现（用来量化"引擎还能榨出多少分"）：
+`raider` 是基线之外的得分参照实现；`vanguard` 是在 `raider` 上重构的新一代抢旗 AI，
+也是当前最强对手（用来量化"引擎还能榨出多少分"）：
 
 | AI | 策略 | 备注 |
 |---|---|---|
@@ -185,6 +192,22 @@ cli 侧的集成测试在 `crates/cli/tests/`：`seed_modes.rs`（三种种子�
 | `greedy_flag` | 抢最近的旗 → 回己方阵营得分；没有旗时在中心区待命（三单位分散占位） | 主基线 |
 | `defender` | 守在己方阵营 3×3 内（空闲时每 25 tick 在 9 格里轮换站位），只打进入射程的敌人 | 反抢旗基线 |
 | `raider` | 流水线抢旗：互斥分配地上旗、携带者避开火力、拦截敌方携带者、窄走廊主动换位 | 非基线，得分参照（见下） |
+| `vanguard` | 受威胁的旗占格不拾、空闲单位全员拦截、移动后同 tick 攻击、团队护送/支援 | 非基线，新一代最强（2 队对 `raider` 总胜率约 87–88%，见 `docs/ai-experiments-vanguard.md`） |
+
+### vanguard（新一代抢旗 AI）
+
+`vanguard` 在 `raider` 上做了 5 项结构性改进：受威胁的旗占格不拾并反击、空闲单位全员拦截敌方携带者、
+移动后同 tick 攻击（利用 §9 结算顺序）、团队护送/支援/血量分旗/错位待命、携带者最短路径内累计避险。
+最终 `per-match` + 双向换槽位结果：
+
+- 2 队 vs `raider`（每项 2000 局）：`910001` 1739/98/163（总胜率 87.0%，10.57 vs 6.40）、
+  `920001` 1746/107/147（87.3%，10.61 vs 6.38）、`930001` 1762/92/146（88.1%，10.63 vs 6.36）。
+- 3 队 `vanguard / raider / greedy_flag`（1500 局）：`vanguard` 53.8%、12.11 分；`raider` 32.3%、9.64 分。
+- 3 队 `vanguard / greedy_flag / defender`（900 局）：`vanguard` 93.9%、17.44 分
+  （上一代 `raider` 同组合为 93.3%、16.24 分）。
+
+设计取舍、逐步实验、失败回滚与配对数据见 [docs/ai-experiments-vanguard.md](docs/ai-experiments-vanguard.md)。
+复现：`python3 tools/bench_ai.py vanguard raider --matches 1000 --base-seed 910001`。
 
 已记录在代码注释里的取舍（改动前请先读 `crates/ai/src/greedy_flag.rs` 与 `defender.rs` 的模块文档）：
 
@@ -197,6 +220,7 @@ cli 侧的集成测试在 `crates/cli/tests/`：`seed_modes.rs`（三种种子�
 - `defender` 在本游戏里**天然很少开火**：得分要把旗送回**自己**阵营，对手没有理由走进你的基地，
   所以 `THREAT_RADIUS` 常常整局不触发——这是地图/规则决定的，不是 AI 失效。
 - 想量化上述指标：`python3 tools/analyze_ai.py out/<run>`（可按 AI 名字拆分）。
+- 想量化抢旗转化：`python3 tools/analyze_carrier.py out/<run>`（拾旗/掉旗/得分/击杀，按 AI 名字聚合）。
 
 ### 评测口径（先读）
 
@@ -211,6 +235,9 @@ python3 tools/bench_ai.py raider greedy_flag --matches 500 --base-seed 910001
 
 | 对局 | 胜 / 平 / 负 | 场均得分 | 对手场均 |
 |---|---|---|---|
+| `vanguard` vs `raider`（2 队，seed 910001，2000 局/1000 图） | 1739 / 98 / 163（**87.0%**） | **10.57** | 6.40 |
+| `vanguard` vs `raider`（2 队，seed 920001，2000 局/1000 图） | 1746 / 107 / 147（**87.3%**） | **10.61** | 6.38 |
+| `vanguard` vs `raider`（2 队，seed 930001，2000 局/1000 图） | 1762 / 92 / 146（**88.1%**） | **10.63** | 6.36 |
 | `raider` vs `greedy_flag`（2 队，1000 局 / 500 图） | 908 / 37 / 55（**90.8%**） | **11.19** | 4.69 |
 | `raider` vs `random`（2 队，1000 局 / 500 图） | 932 / 68 / 0（93.2%） | 14.89 | 0.00 |
 | `raider` + `greedy_flag` + `defender`（3 队，750 局，轮换槽位） | 700 / 15 / 35（**93.3%**） | **16.24** | 7.54 / 0.00 |
@@ -227,15 +254,17 @@ python3 tools/bench_ai.py raider greedy_flag --matches 500 --base-seed 910001
 `--seed 5` 的场均 8.1 分不是缺陷：该图阵营到中心的最短路是 22 格（单程 22 tick），
 300 tick 内 3 个单位的理论上限约 9–10 分，实测 9 分。
 
-### 尝试做出更强的 AI（未成功）
+### AI 迭代历史
 
 以 `raider` 为基线，后续试了 8 个方向（预测设伏 + 拦截半径、带权绕路、射程内停火、
 护送优先、集火、终局控旗、拦截"最接近回城"的携带者、完全关闭拦截），
 在 800–1000 张随机地图上**全部不超过基线**；
 纯克隆的 A/A 对照是精确的 50/50。实验数据、原因分析与后续方向见
 [docs/ai-experiments.md](docs/ai-experiments.md)。没有把同水平的 900 行副本合入仓库。
+之后 `vanguard` 通过重构角色优先级与利用规则结算顺序超过 `raider`，见
+[docs/ai-experiments-vanguard.md](docs/ai-experiments-vanguard.md)。
 
-## 贡献者## 贡献者
+## 贡献者
 
 - 项目发起、规则设计与验收：[Woshichinese114514](https://github.com/Woshichinese114514)
 - Rust 引擎 / 地图生成 / AI / 评分 / CLI / Web UI 回放查看器：**DeepSeek**（AI 结对实现，

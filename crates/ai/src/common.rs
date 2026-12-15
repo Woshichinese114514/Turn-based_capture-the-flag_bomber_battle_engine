@@ -539,6 +539,44 @@ impl<'a> UnitPlan<'a> {
         true
     }
 
+    /// 只看「移动成功后」的位置是否合法攻击目标（vanguard 用）。
+    ///
+    /// 与 [`Self::legal_attack_targets`] 的区别：不要求原位置也能打到。这样单位
+    /// 可以「移动一步进入射程 + 同 tick 攻击」，引擎的结算顺序（移动 → 攻击）支持它；
+    /// 代价是移动若因跨队抢格冲突而失败，这条攻击会记一次非法动作——冲突概率低，
+    /// 用这点日志噪音换每 tick 的实质伤害值得。
+    pub fn legal_attack_targets_relaxed(&self, obs: &Observation) -> Vec<EntityId> {
+        if !self.attack_ready() {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for enemy in &obs.units {
+            if !enemy.alive || enemy.team == self.unit.team {
+                continue;
+            }
+            if self.attack_legal_at(obs, enemy.id, self.pos_now) {
+                targets.push(enemy.id);
+            }
+        }
+        targets.sort_unstable();
+        targets
+    }
+
+    /// 只在「移动成功后」的位置合法时登记攻击（见 [`Self::legal_attack_targets_relaxed`]）。
+    pub fn try_attack_relaxed(&mut self, obs: &Observation, target: EntityId) -> bool {
+        if !self.attack_ready() {
+            return false;
+        }
+        if !self.attack_legal_at(obs, target, self.pos_now) {
+            return false;
+        }
+        self.actions.push(Action::Attack(target));
+        self.ap -= 1;
+        self.has_attack = true;
+        self.attack_target = Some(target);
+        true
+    }
+
     /// 是否能放炸弹：还有 AP、本 tick 未放过；且**当前位置与移动后位置都不是阵营格**。
     ///
     /// docs/rules.md §1：任何阵营格内禁止放炸弹。炸弹在移动之后结算，所以两个位置都要检查。

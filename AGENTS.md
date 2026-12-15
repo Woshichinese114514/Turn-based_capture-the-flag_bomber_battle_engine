@@ -100,13 +100,15 @@ cli -> scoring -> protocol
 
   ```bash
   ./scripts/cargo build --release -p cli
-  python3 tools/bench_ai.py raider greedy_flag --matches 500 --base-seed 910001
+  python3 tools/bench_ai.py vanguard raider --matches 1000 --base-seed 910001
   ```
 
   产物在 `out/bench_ab/`（已忽略）。正式对比前先跑一次 A/A 对照（把同一实现注册成两个名字），
   确认约 50/50，否则槽位/种子/统计口径有问题。
-- `python3 tools/analyze_ai.py out/<run>` 可量化移动冲突、非法动作、A→B→A 横跳、掉虚空。
-- `raider` 之后的 8 个改进方向都没超过基线，原因与数据见 `docs/ai-experiments.md`；不要重复试。
+- `python3 tools/analyze_ai.py out/<run>` 可量化移动冲突、非法动作、A→B→A 横跳、掉虚空；
+  `python3 tools/analyze_carrier.py out/<run>` 可量化拾旗/掉旗/得分/击杀。
+- `vanguard` 是当前最强 AI（2 队对 `raider` 总胜率约 87–88%，3 队同样领先），改动它时以 `vanguard` 为基线并保持 `per-match` + 双向换槽位 + 配对验证；设计与实验数据见 `docs/ai-experiments-vanguard.md`。
+- `raider` 之后的 8 个增量改进方向都没超过基线，原因与数据见 `docs/ai-experiments.md`（历史记录，不要重复试；`vanguard` 走的是不同的结构性路线）。
 
 ## TODO：AI 调度/寻路优化（下次优先）
 

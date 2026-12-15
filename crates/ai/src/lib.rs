@@ -1,12 +1,13 @@
-//! # ai —— AI 注册表与三个内置基线 AI
+//! # ai —— AI 注册表与内置基线 / 参照 / 新一代 AI
 //!
 //! 本 crate 把「AI 怎么做决策」与「引擎怎么跑对局」彻底分开：`sim` 只认 [`sim::ai::TeamAi`]
 //! 这个 trait，AI 只能通过 [`sim::ai::Observation`]（一份只读快照）观察战场，通过
 //! [`sim::ai::TeamActions`] 提交意图。这样 AI 无法偷看引擎内部状态，也无法改变规则。
 //!
-//! ## 四个内置 AI 的定位
+//! ## 五个内置 AI 的定位
 //!
-//! 它们不是「强 AI」，而是**行为可预期、可复现的对照基线**，用来验证引擎、做后续 AI 的 A/B 基准：
+//! 前四个是**行为可预期、可复现的对照基线**，用来验证引擎、做后续 AI 的 A/B 基准；
+//! `vanguard` 是在 `raider` 之上重构的新一代抢旗 AI（设计见 `docs/ai-experiments-vanguard.md`）：
 //!
 //! | 名字 | 常量 | 行为 |
 //! |---|---|---|
@@ -14,6 +15,7 @@
 //! | `greedy_flag` | [`AI_GREEDY_FLAG`] | 抢最近的地上旗、沿最短路送回己方阵营 |
 //! | `defender` | [`AI_DEFENDER`] | 守家，打靠近阵营的敌人 |
 //! | `raider` | [`AI_RAIDER`] | 流水线抢旗（互斥分旗 / 携带者避险 / 拦截 / 换位），得分参照 |
+//! | `vanguard` | [`AI_VANGUARD`] | 新一代抢旗（占旗不拾 / 全员拦截 / 移动后同 tick 攻击 / 团队协作） |
 //!
 //! ## 扩展点只有一个
 //!
@@ -30,6 +32,7 @@ mod defender;
 mod greedy_flag;
 mod raider;
 mod random;
+mod vanguard;
 
 pub mod common;
 
@@ -37,6 +40,7 @@ pub use defender::DefenderAi;
 pub use greedy_flag::GreedyFlagAi;
 pub use raider::RaiderAi;
 pub use random::RandomAi;
+pub use vanguard::VanguardAi;
 pub use sim::ai::TeamAi;
 
 use std::collections::BTreeMap;
@@ -55,6 +59,8 @@ pub const AI_GREEDY_FLAG: &str = "greedy_flag";
 pub const AI_DEFENDER: &str = "defender";
 /// 流水线抢旗 AI 的名字（基线之外的第四个 AI，用于和基线做 A/B）。
 pub const AI_RAIDER: &str = "raider";
+/// 新一代抢旗 AI 的名字。
+pub const AI_VANGUARD: &str = "vanguard";
 /// CLI 未指定 `--ai` 时使用的默认 AI。
 pub const DEFAULT_AI: &str = AI_RANDOM;
 
@@ -106,7 +112,10 @@ pub fn register_all() -> AiRegistry {
             Box::new(GreedyFlagAi::new(ai_seed))
         })
         .register(AI_DEFENDER, |ai_seed| Box::new(DefenderAi::new(ai_seed)))
-        .register(AI_RAIDER, |ai_seed| Box::new(RaiderAi::new(ai_seed)));
+        .register(AI_RAIDER, |ai_seed| Box::new(RaiderAi::new(ai_seed)))
+        .register(AI_VANGUARD, |ai_seed| {
+            Box::new(VanguardAi::new(ai_seed))
+        });
     registry
 }
 
@@ -118,13 +127,19 @@ mod tests {
     #[test]
     fn register_all_registers_all_builtins() {
         let registry = register_all();
-        for name in [AI_RANDOM, AI_GREEDY_FLAG, AI_DEFENDER, AI_RAIDER] {
+        for name in [AI_RANDOM, AI_GREEDY_FLAG, AI_DEFENDER, AI_RAIDER, AI_VANGUARD] {
             assert!(registry.contains(name), "{name} 必须在注册表里");
         }
         // names() 必须已排序（docs/internal-api.md §4）：BTreeMap 保证字典序。
         assert_eq!(
             registry.names(),
-            vec![AI_DEFENDER, AI_GREEDY_FLAG, AI_RAIDER, AI_RANDOM]
+            vec![
+                AI_DEFENDER,
+                AI_GREEDY_FLAG,
+                AI_RAIDER,
+                AI_RANDOM,
+                AI_VANGUARD,
+            ]
         );
         assert!(registry.contains(DEFAULT_AI), "默认 AI 必须可用");
         assert_eq!(DEFAULT_AI, AI_RANDOM);
@@ -147,6 +162,7 @@ mod tests {
             (AI_GREEDY_FLAG, 2),
             (AI_DEFENDER, 3),
             (AI_RAIDER, 4),
+            (AI_VANGUARD, 5),
         ] {
             let ai = registry.create(name, seed).expect("内置 AI 必须可创建");
             assert_eq!(ai.name(), name, "create 出来的实例名字必须与注册名一致");
