@@ -192,7 +192,8 @@ fn validate_args(args: &RunArgs, warnings: &mut Vec<String>) -> Result<(), CliEr
             supported: mapgen::MAP_GEN_VERSION,
         });
     }
-    if args.units_per_team == 0 {
+    // [BUG-ATTACK-010][已修复] 复现：--units-per-team 10 --matches 1 退出码 0，manifest 写 10 但每队只生成 9 个单位且仅警告规则未调参；问题：超出 3×3 阵营容量的单位被静默丢弃；严重级别：P2
+    if args.units_per_team == 0 || args.units_per_team > 9 {
         return Err(CliError::BadUnitsPerTeam(args.units_per_team));
     }
     if args.units_per_team != 3 {
@@ -283,30 +284,7 @@ fn build_scoring_config(args: &RunArgs) -> Result<ScoringConfig, CliError> {
     config.baseline_rating = args.baseline_rating;
     config.points_per_decade = args.points_per_decade;
 
-    let weights = [
-        config.weight_win_rate,
-        config.weight_score_share,
-        config.weight_kill_ratio,
-    ];
-    if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        return Err(CliError::BadWeights(format!(
-            "权重必须是有限非负数，得到 {weights:?}"
-        )));
-    }
-    let sum: f64 = weights.iter().sum();
-    // 写成 `<= 0.0 || !is_finite()` 而不是 `!(sum > 0.0)`：两者对 NaN 的行为一致
-    // （都判错），但显式写法能说明「NaN 也算非法权重」，也避免 clippy 的
-    // `neg_cmp_op_on_partial_ord` 警告。
-    if sum <= 0.0 || !sum.is_finite() {
-        return Err(CliError::BadWeights(
-            "三个权重之和必须大于 0，否则 strength 恒等于 0.5，评分没有意义".to_string(),
-        ));
-    }
-    if !config.baseline_rating.is_finite() || !config.points_per_decade.is_finite() {
-        return Err(CliError::BadWeights(
-            "--baseline-rating / --points-per-decade 必须是有限数".to_string(),
-        ));
-    }
+    config.validate().map_err(CliError::BadWeights)?;
     Ok(config)
 }
 
@@ -384,6 +362,9 @@ fn write_outputs(
 ) -> Result<(), CliError> {
     let out_dir = args.out.as_path();
     fs::create_dir_all(out_dir).map_err(|e| CliError::create_dir(out_dir, e))?;
+    // 清理本目录上一批留下的 replays/match_*.jsonl（包括 --replay-sample none 分支），
+    // 避免旧回放与新 manifest/matches 混放；只删除本工具的 match_*.jsonl，不误删无关文件。
+    clear_stale_replays(out_dir)?;
 
     // manifest 与 summary：对象小，直接 pretty 便于人读。
     let manifest_json = serde_json::to_string_pretty(manifest)? + "\n";
@@ -416,11 +397,51 @@ fn write_outputs(
     if replays.is_empty() {
         return Ok(());
     }
+    // [BUG-REVIEW-008][已修复] 位置 crates/cli/src/runner.rs:419 / 问题：复用已有输出目录时只写本次回放、不清理旧 replays/match_*.jsonl，旧批次回放残留与新的 matches.jsonl/manifest 混在一起（实测 3 局→1 局后仍有 3 个文件） / 严重级别：P2
+    // [BUG-ATTACK-005][已修复] 复现：先跑 2 局再以 --matches 1 --replay-sample none 复用同一 --out，replays/ 仍留 2 个旧文件且 manifest/matches 只记 1 局；问题：写盘前未清理旧回放，none 分支还提前 return 不清目录；严重级别：P2
     let replays_dir = out_dir.join("replays");
     fs::create_dir_all(&replays_dir).map_err(|e| CliError::create_dir(&replays_dir, e))?;
     for (index, text) in replays {
         let path = replays_dir.join(format!("match_{index:05}.jsonl"));
         write_text(&path, text)?;
+    }
+    Ok(())
+}
+
+/// 清理输出目录 `replays/` 下旧的 `match_*.jsonl`。
+///
+/// 只匹配本工具写出的文件名格式；目录里的其他文件（用户备注、脚本等）保持不动。
+/// 目录不存在时视为无需清理。
+fn clear_stale_replays(out_dir: &Path) -> Result<(), CliError> {
+    let replays_dir = out_dir.join("replays");
+    if !replays_dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&replays_dir).map_err(|e| CliError::ReadDir {
+        path: replays_dir.clone(),
+        source: e,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| CliError::ReadDir {
+            path: replays_dir.clone(),
+            source: e,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| CliError::ReadDir {
+            path: replays_dir.clone(),
+            source: e,
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("match_") && name.ends_with(".jsonl") {
+            fs::remove_file(&path).map_err(|e| CliError::RemoveFile {
+                path: path.clone(),
+                source: e,
+            })?;
+        }
     }
     Ok(())
 }
@@ -512,6 +533,16 @@ mod tests {
         args.units_per_team = 5;
         validate_args(&args, &mut warnings).expect("非默认单位数只是警告");
         assert!(warnings.iter().any(|w| w.contains("units-per-team")), "{warnings:?}");
+
+        // 超过 3×3 阵营容量（9）或为 0 必须报错（U08）。
+        for bad in [0u8, 10] {
+            let mut args = args_with(&[], 2);
+            args.units_per_team = bad;
+            assert!(matches!(
+                validate_args(&args, &mut warnings).unwrap_err(),
+                CliError::BadUnitsPerTeam(value) if value == bad
+            ));
+        }
     }
 
     #[test]
@@ -536,6 +567,14 @@ mod tests {
             build_scoring_config(&args).unwrap_err(),
             CliError::BadWeights(_)
         ));
+
+        // 极端但有限的评分参数若导致 rating 溢出，CLI 必须在运行前拒绝。
+        let mut args = args_with(&[], 2);
+        args.baseline_rating = f64::MAX;
+        args.points_per_decade = f64::MAX;
+        let err = build_scoring_config(&args).unwrap_err();
+        assert!(matches!(err, CliError::BadWeights(_)), "{err}");
+        assert!(err.to_string().contains("溢出"), "{err}");
     }
 
     #[test]

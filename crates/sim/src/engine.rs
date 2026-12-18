@@ -79,6 +79,13 @@ impl Sim {
                 expected: config.teams as usize,
             });
         }
+        let max_units = (config.rules.base_size as usize) * (config.rules.base_size as usize);
+        if config.rules.units_per_team == 0 || config.rules.units_per_team as usize > max_units {
+            return Err(SimError::BadUnitsPerTeam {
+                got: config.rules.units_per_team,
+                max: max_units,
+            });
+        }
         if !is_supported_version(config.map_gen_version) {
             return Err(SimError::UnsupportedMapGenVersion(config.map_gen_version));
         }
@@ -95,9 +102,10 @@ impl Sim {
         // 用协议自带的校验器再验一遍：地图要写进回放 init 行，宁可在这里失败。
         map.to_map_init().validate().map_err(SimError::BadMap)?;
 
-        let state = GameState::new(config.teams, &config.rules, &map);
+        let state = GameState::new(config.teams, &config.rules, &map)?;
         let rng = Rng::new(config.seed);
-        let init = build_init(&config, &map, &ais);
+        let ai_names = resolve_ai_names(&config, &ais);
+        let init = build_init(&config, &map, &ai_names);
 
         Ok(Self {
             config,
@@ -172,7 +180,15 @@ impl Sim {
             kills: self.state.kills.clone(),
             deaths: self.state.deaths.clone(),
             winner: self.decide_winner(),
-            ai_names: self.config.ai_names.clone(),
+            // [BUG-REVIEW-007][已修复] 位置 crates/sim/src/engine.rs:175 / 问题：outcome.ai_names 直接用 config.ai_names（可为空/短），build_init 却用实例 ai.name() 兜底，导致 init 与 end 的 AI 名不一致（空配置单测只断言 init） / 严重级别：P2
+            // 与 init.teams[].ai_name 使用同一份已解析结果（见 resolve_ai_names），
+            // 保证回放 init 与结果 end / matches.jsonl 的名字和长度一致。
+            ai_names: self
+                .init
+                .teams
+                .iter()
+                .map(|team| team.ai_name.clone())
+                .collect(),
         }
     }
 
@@ -190,7 +206,25 @@ impl Sim {
             // 决策前快照：此时本 tick 还没有任何动作被结算。
             let obs: Observation = self.state.observation(team, &self.config, &self.map);
             let actions = self.ais[team as usize].decide(&obs);
-            commands.extend(actions.commands);
+            // [BUG-ATTACK-002][已修复] 复现：临时 TeamAi harness 令 0 队提交 1 队 unit 4 的 Move(Down)，unit4 被成功移动且无 illegal_action；问题：未校验 command.unit 属于决策队伍，AI 可代控敌方单位；严重级别：P1
+            for command in actions.commands {
+                let owner = self.state.unit(command.unit).map(|unit| unit.team);
+                if let Some(owner) = owner {
+                    if owner != team {
+                        // 跨队指令一律拒绝：AI 只能指挥自己的单位（否则可代控敌方，
+                        // 等于绕过规则与 Observation 边界）。拒绝按非法动作记录，不消耗 AP。
+                        self.state.push_event(GameEvent::IllegalAction {
+                            unit: command.unit,
+                            action: command.action.label(),
+                            reason: format!(
+                                "单位属于队伍 {owner}，决策队伍 {team} 不能指挥其他队伍的单位"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                commands.push(command);
+            }
         }
 
         // ---- 3. 统一结算：移动 → 虚空致死 → 攻击 → 放炸弹 → 拾旗 ----
@@ -240,6 +274,7 @@ impl Sim {
         self.state.take_frame()
     }
 
+    // [BUG-REVIEW-003][已修复] 位置 crates/sim/src/engine.rs:244 / 问题：all_dead_loses 只在 should_finish 提前结束，decide_winner 仍按分数/击杀判胜，全灭队仍可能被判赢（rules §8「全灭判负」未实现） / 严重级别：P2
     /// 结束条件：达到 tick 上限，或启用了 `all_dead_loses` 且只剩一队有存活单位。
     fn should_finish(&self) -> bool {
         if self.state.tick >= self.config.max_ticks {
@@ -256,11 +291,21 @@ impl Sim {
 
     /// 按 `win_condition` 判定胜者（委托给纯函数 [`decide_winner`]，便于单测覆盖各种并列组合）。
     fn decide_winner(&self) -> Option<TeamId> {
+        let alive_mask: Option<Vec<bool>> = if self.config.all_dead_loses {
+            Some(
+                (0..self.config.teams)
+                    .map(|team| self.state.alive_count(team) > 0)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         decide_winner(
             &self.state.scores,
             &self.state.kills,
             self.config.teams,
             self.config.win_condition,
+            alive_mask.as_deref(),
         )
     }
 }
@@ -273,6 +318,9 @@ impl Sim {
 /// 注意「分数为 0 的全场平局」与「有队伍得分为负」都不特殊处理：
 /// 只要最高分是唯一的就有胜者，否则平局。
 ///
+/// `alive_teams` 为 `Some` 时（启用 `all_dead_loses`）先排除没有存活单位的队伍：
+/// 全灭队不能获胜（全灭判负）；若没有队伍存活则平局。
+///
 /// 抽成纯函数是因为胜负判定全是边界情况（并列、部分并列、击杀再并列），
 /// 直接对数组做单测比「构造一整局打到恰好并列」可靠得多。
 pub(crate) fn decide_winner(
@@ -280,9 +328,24 @@ pub(crate) fn decide_winner(
     kills: &[u32],
     teams: u8,
     condition: WinCondition,
+    alive_teams: Option<&[bool]>,
 ) -> Option<TeamId> {
-    let best_score = *scores.iter().max()?;
-    let score_leaders: Vec<usize> = (0..teams as usize)
+    let eligible: Vec<usize> = (0..teams as usize)
+        .filter(|team| {
+            alive_teams.is_none_or(|alive| alive.get(*team).copied().unwrap_or(false))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let best_score = eligible
+        .iter()
+        .filter_map(|team| scores.get(*team))
+        .copied()
+        .max()?;
+    let score_leaders: Vec<usize> = eligible
+        .iter()
+        .copied()
         .filter(|team| scores.get(*team) == Some(&best_score))
         .collect();
     if score_leaders.len() == 1 {
@@ -345,15 +408,21 @@ pub struct PlayOutcome {
 /// 复活阶段（规则 §9 第 5 步、§2）。
 ///
 /// 语义细节：
-/// * 死亡当 tick 就会进入这里的递减（`§9` 把第 5 步排在第 3 步之后），
-///   因此 `respawn_ticks = 10` 时单位在死亡后第 10 个 tick 复活。
+/// * 死亡当 tick **不递减**刚进入的倒计时（`died_tick == 当前 tick` 的跳过本轮）：
+///   死亡时 `respawn_timer = respawn_ticks`（默认 10），到第 10 个后续 tick 减到 0
+///   并尝试复活，因此死亡 tick 到复活 tick 的间隔恰好是 10（docs/rules.md §2/§14-11）。
 /// * 减到 0 时尝试在**己方阵营 3×3**内找空格：行优先取第一个没有被存活单位占据的格。
 ///   没有随机性 —— 规则没有要求随机复活点，确定性的选择让回放更稳定。
 /// * 阵营满员：`respawn_timer` 保持 0，下一个 tick 继续尝试（不重置成 10）。
 pub(crate) fn resolve_respawns(state: &mut GameState, map: &MapData, rules: &RulesConfig) {
-    // 先递减所有死亡单位的倒计时。
+    // [BUG-REVIEW-002][已修复] 位置 crates/sim/src/engine.rs:359 / 问题：死亡当 tick 的第 5 阶段就递减倒计时，respawn_ticks=10 实际只隔 9 tick 复活（回放 tick4→13），rules §2/§14-11 要求 10 tick；单测未计死亡 tick / 严重级别：P1
+    // 先递减所有死亡单位的倒计时；死亡当 tick 进入的倒计时不递减。
+    let current_tick = state.tick;
     for unit in state.units_mut() {
         if unit.alive {
+            continue;
+        }
+        if unit.died_tick == Some(current_tick) {
             continue;
         }
         if unit.respawn_timer > 0 {
@@ -403,25 +472,33 @@ fn find_free_base_cell(state: &GameState, base: Coord, rules: &RulesConfig) -> O
     None
 }
 
+/// 统一解析每队 AI 名字：`config.ai_names` 非空优先，否则退回实例 `ai.name()`。
+///
+/// init.teams[].ai_name 与 outcome().ai_names 共用这一份结果，避免两端不一致。
+fn resolve_ai_names(config: &MatchConfig, ais: &[Box<dyn TeamAi>]) -> Vec<String> {
+    (0..config.teams)
+        .map(|team| {
+            config
+                .ai_names
+                .get(team as usize)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .or_else(|| ais.get(team as usize).map(|ai| ai.name().to_string()))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// 拼装回放 `init` 行。
-fn build_init(config: &MatchConfig, map: &MapData, ais: &[Box<dyn TeamAi>]) -> ReplayInit {
+fn build_init(config: &MatchConfig, map: &MapData, ai_names: &[String]) -> ReplayInit {
     let teams = (0..config.teams)
         .map(|team| {
             let base = map.base_of(team).unwrap_or(Coord::new(0, 0));
             TeamInfo {
                 team_id: team,
-                // AI 名以 `MatchConfig.ai_names` 为准：docs/internal-api.md 明确该字段
-                // 「写进 init/结果」，两端必须同一来源，否则同一场对局 init 与 end
-                // 会报出不同名字（统计/复盘按下标对齐时会错位）。
-                // 只有当配置里该队名字为空串时，才退回实例自报的 `ai.name()`，
-                // 这样嵌入方即使漏填也不会得到空名字。
-                ai_name: config
-                    .ai_names
-                    .get(team as usize)
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .or_else(|| ais.get(team as usize).map(|ai| ai.name().to_string()))
-                    .unwrap_or_default(),
+                // 名字在 Sim::new 里由 resolve_ai_names 统一解析（config 优先，空则实例自报），
+                // init 与 outcome 共用，避免同一场对局两端报出不同名字。
+                ai_name: ai_names.get(team as usize).cloned().unwrap_or_default(),
                 base_x: base.x,
                 base_y: base.y,
             }
@@ -437,5 +514,88 @@ fn build_init(config: &MatchConfig, map: &MapData, ais: &[Box<dyn TeamAi>]) -> R
         flag_spawn_interval: config.rules.flag_spawn_interval,
         center_radius: config.rules.flag_capture_radius,
         seed: config.seed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::TeamActions;
+
+    struct Passive;
+
+    impl TeamAi for Passive {
+        fn name(&self) -> &str {
+            "passive"
+        }
+        fn decide(&mut self, _obs: &Observation) -> TeamActions {
+            TeamActions::new()
+        }
+    }
+
+    /// U05：启用 all_dead_loses 时，全灭队即使分数最高也不能获胜；默认关闭时仍按分数判胜。
+    #[test]
+    fn all_dead_loses_rule_excludes_eliminated_teams() {
+        let mut config = MatchConfig::new(2, 1);
+        config.width = 15;
+        config.height = 15;
+        config.max_ticks = 5;
+        config.all_dead_loses = true;
+        let ais: Vec<Box<dyn TeamAi>> = vec![Box::new(Passive), Box::new(Passive)];
+        let mut sim = Sim::new(config, ais).expect("测试配置必须合法");
+        sim.state.scores[0] = 99;
+
+        let team0: Vec<EntityId> = sim
+            .state
+            .units()
+            .iter()
+            .filter(|unit| unit.team == 0)
+            .map(|unit| unit.id)
+            .collect();
+        {
+            let Sim {
+                config,
+                map,
+                state,
+                rng,
+                ..
+            } = &mut sim;
+            for id in team0 {
+                state.kill_unit(id, None, map, &config.rules, rng);
+            }
+        }
+
+        assert_eq!(
+            sim.outcome().winner,
+            Some(1),
+            "全灭的 team0 即使 99 分也不能获胜，剩余存活队胜"
+        );
+
+        // 关闭该规则时同一状态仍按分数判定（回归保护：默认行为不变）。
+        sim.config.all_dead_loses = false;
+        assert_eq!(sim.outcome().winner, Some(0));
+
+        // 启用规则且两队都全灭 → 平局（无胜者）。
+        sim.config.all_dead_loses = true;
+        let team1: Vec<EntityId> = sim
+            .state
+            .units()
+            .iter()
+            .filter(|unit| unit.team == 1)
+            .map(|unit| unit.id)
+            .collect();
+        {
+            let Sim {
+                config,
+                map,
+                state,
+                rng,
+                ..
+            } = &mut sim;
+            for id in team1 {
+                state.kill_unit(id, None, map, &config.rules, rng);
+            }
+        }
+        assert_eq!(sim.outcome().winner, None, "全部队伍全灭 → 平局");
     }
 }

@@ -21,12 +21,13 @@
 
     ./scripts/cargo build --release -p cli
     python3 tools/bench_ai.py raider greedy_flag --matches 500 --base-seed 910001
-    python3 tools/bench_ai.py raider random --matches 200 --teams 2
-    python3 tools/bench_ai.py raider greedy_flag defender --matches 200 --teams 3
+    python3 tools/bench_ai.py raider random --matches 200
+    python3 tools/bench_ai.py raider greedy_flag defender --matches 200
 
 产物写在 `out/bench_ab/`（已被 .gitignore 忽略），可加 `--keep` 保留供分析。
 """
 
+# [BUG-REVIEW-022][已修复] 位置 tools/bench_ai.py:24 / 问题：docstring 的用法示例带 `--teams 2`/`--teams 3`，argparse 未定义 --teams，照文档执行会报 unrecognized arguments / 严重级别：P3
 from __future__ import annotations
 
 import argparse

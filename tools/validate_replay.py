@@ -101,6 +101,42 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+U32_MAX = 0xFFFFFFFF
+U64_MAX = 0xFFFFFFFFFFFFFFFF
+I32_MIN = -(1 << 31)
+I32_MAX = (1 << 31) - 1
+
+
+def _expect_int(
+    obj: dict[str, Any],
+    key: str,
+    ctx: str,
+    report: "Report",
+    line: int,
+    *,
+    lo: int | None = None,
+    hi: int | None = None,
+    nullable: bool = False,
+) -> bool:
+    """校验字段是整数（可空字段允许 null）并可选检查范围；返回字段是否类型合法。"""
+    if key not in obj:
+        return False
+    value = obj[key]
+    if nullable and value is None:
+        return True
+    if not _is_int(value):
+        allowed = "整数或 null" if nullable else "整数"
+        report.error(line, f"{ctx} 的 {key} 必须是{allowed}，得到 {value!r}")
+        return False
+    if lo is not None and value < lo:
+        report.error(line, f"{ctx} 的 {key}={value} 超出范围（应 ≥ {lo}）")
+        return False
+    if hi is not None and value > hi:
+        report.error(line, f"{ctx} 的 {key}={value} 超出范围（应 ≤ {hi}）")
+        return False
+    return True
+
+
 def _require(obj: dict[str, Any], keys: tuple[str, ...], report: Report, line: int, ctx: str) -> bool:
     """检查必填字段是否齐全（只检查存在性，类型由各自的检查函数负责）。"""
     ok = True
@@ -129,6 +165,23 @@ def _check_coord(obj: dict[str, Any], x_key: str, y_key: str, width: int, height
         report.error(line, f"{ctx} 坐标 ({x},{y}) 越界（地图 {width}×{height}）")
 
 
+# 每种事件的整数类型字段（docs/replay-format.md §5）；其余字段在下方做专项校验。
+EVENT_INT_FIELDS: dict[str, tuple[str, ...]] = {
+    "unit_moved": ("unit", "from_x", "from_y", "to_x", "to_y"),
+    "unit_attacked": ("attacker", "target", "damage"),
+    "unit_died": ("unit", "team"),
+    "unit_respawned": ("unit", "team", "x", "y"),
+    "flag_picked": ("unit", "flag"),
+    "flag_dropped": ("flag", "x", "y"),
+    "flag_spawned": ("flag", "x", "y"),
+    "score": ("team", "unit", "flag", "new_score"),
+    "bomb_placed": ("unit", "bomb", "x", "y", "timer"),
+    "bomb_exploded": ("bomb", "x", "y", "radius"),
+    "move_conflict": ("x", "y"),
+    "illegal_action": ("unit",),
+}
+
+
 def _check_event(event: Any, report: Report, line: int, teams: int, width: int, height: int,
                  unit_ids: set[int]) -> None:
     if not isinstance(event, dict):
@@ -143,10 +196,13 @@ def _check_event(event: Any, report: Report, line: int, teams: int, width: int, 
         # 未知事件类型不算错误：这是向前兼容——旧 UI 读新引擎的回放时应当忽略而不是崩。
         report.warn(line, f"未知事件类型 {etype!r}（可能是更新版本引擎新增的事件）")
         return
-    _require(event, EVENT_FIELDS[etype], report, line, f"{etype} 事件")
+    ctx = f"{etype} 事件"
+    _require(event, EVENT_FIELDS[etype], report, line, ctx)
+    for key in EVENT_INT_FIELDS.get(etype, ()):
+        _expect_int(event, key, ctx, report, line)
 
     if "x" in EVENT_COORD_FIELDS.get(etype, ()):
-        _check_coord(event, "x", "y", width, height, report, line, f"{etype} 事件")
+        _check_coord(event, "x", "y", width, height, report, line, ctx)
     if etype == "unit_moved":
         _check_coord(event, "from_x", "from_y", width, height, report, line, "unit_moved 起点")
         _check_coord(event, "to_x", "to_y", width, height, report, line, "unit_moved 终点")
@@ -157,23 +213,44 @@ def _check_event(event: Any, report: Report, line: int, teams: int, width: int, 
             report.warn(line, f"{etype} 事件的 {key}={event[key]} 不在本帧单位列表中")
     if "team" in event and _is_int(event["team"]) and not (0 <= event["team"] < teams):
         report.error(line, f"{etype} 事件的 team={event['team']} 超出队伍数 {teams}")
-    if etype == "move_conflict":
+
+    if etype == "unit_attacked":
+        _expect_int(event, "damage", ctx, report, line, lo=0, hi=255)
+    elif etype == "unit_died":
+        _expect_int(event, "by", ctx, report, line, lo=0, hi=U32_MAX, nullable=True)
+    elif etype == "score":
+        _expect_int(event, "new_score", ctx, report, line, lo=I32_MIN, hi=I32_MAX)
+    elif etype == "bomb_placed":
+        _expect_int(event, "timer", ctx, report, line, lo=0, hi=255)
+        if _is_int(event.get("timer")) and event["timer"] not in (1, 2):
+            report.warn(line, f"bomb_placed 的 timer={event['timer']}，契约中放置时应为 2（或刚落地的 1）")
+    elif etype == "bomb_exploded":
+        _expect_int(event, "radius", ctx, report, line, lo=0, hi=255)
+        hit_units = event.get("hit_units")
+        if not isinstance(hit_units, list):
+            report.error(line, "bomb_exploded 的 hit_units 必须是数组")
+        elif any(not _is_int(unit) for unit in hit_units):
+            report.error(line, f"bomb_exploded 的 hit_units 必须全为整数：{hit_units!r}")
+    elif etype == "move_conflict":
         units = event.get("units")
         if not isinstance(units, list) or len(units) < 2:
             report.error(line, f"move_conflict 的 units 必须是长度 ≥2 的数组，得到 {units!r}")
-    if etype == "bomb_placed" and "timer" in event and event["timer"] not in (1, 2):
-        report.warn(line, f"bomb_placed 的 timer={event['timer']}，契约中放置时应为 2（或刚落地的 1）")
-    if etype == "bomb_exploded" and not isinstance(event.get("hit_units"), list):
-        report.error(line, "bomb_exploded 的 hit_units 必须是数组")
+        elif any(not _is_int(unit) for unit in units):
+            report.error(line, f"move_conflict 的 units 必须全为整数：{units!r}")
+    elif etype == "illegal_action":
+        for key in ("action", "reason"):
+            if not isinstance(event.get(key), str):
+                report.error(line, f"illegal_action 的 {key} 必须是字符串，得到 {event.get(key)!r}")
 
 
 def validate_file(path: str, args: argparse.Namespace) -> Report:
     report = Report(path, args.max_errors)
+    # [BUG-ATTACK-011][已修复] 复现：非法 UTF-8 文件、5000 位整数 JSON 或 flag.carrier=[] 分别抛 UnicodeDecodeError/ValueError/TypeError traceback 退出；问题：畸形输入未捕获异常，未按约定收集为错误；严重级别：P2
     try:
         with open(path, "r", encoding="utf-8") as handle:
             raw_lines = handle.read().splitlines()
-    except OSError as exc:
-        report.error(None, f"无法读取文件：{exc}")
+    except (OSError, UnicodeDecodeError) as exc:
+        report.error(None, f"无法读取文件或不是合法 UTF-8：{exc}")
         return report
 
     if not raw_lines:
@@ -188,8 +265,9 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
             continue
         try:
             obj = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            report.error(index, f"不是合法 JSON：{exc.msg}")
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+            report.error(index, f"不是合法 JSON：{detail}")
             continue
         if not isinstance(obj, dict):
             report.error(index, f"每行必须是 JSON 对象，得到 {type(obj).__name__}")
@@ -220,19 +298,38 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
     width = height = 0
     unit_ids: set[int] = set()
     if init:
+        # [BUG-ATTACK-013][已修复] 复现：删除 init.seed 的合法回放（docs/replay-format.md §3 标为可选，protocol 有 serde default）被报 ERROR 缺少字段 'seed'；问题：把可选 seed 当必填导致误报；严重级别：P2
         _require(init, ("engine_version", "rules_version", "map_gen_version", "map", "teams",
-                        "max_ticks", "flag_spawn_interval", "center_radius", "seed"),
+                        "max_ticks", "flag_spawn_interval", "center_radius"),
                  report, first_line, "init")
+        # [BUG-REVIEW-016][已修复] 位置 tools/validate_replay.py:285 / 问题：未校验 init.map.map_gen_version 与顶层一致性，也未校验 hp/team/carrying_flag/attacked_this_turn 等必填字段类型；实测 map_gen=9 且这些字段为字符串仍 0 error / 严重级别：P2
+        for key in ("engine_version", "rules_version", "map_gen_version"):
+            _expect_int(init, key, "init", report, first_line, lo=0, hi=U32_MAX)
+        if "seed" in init:
+            _expect_int(init, "seed", "init", report, first_line, lo=0, hi=U64_MAX)
+        _expect_int(init, "max_ticks", "init", report, first_line, lo=0, hi=U32_MAX)
+        _expect_int(init, "flag_spawn_interval", "init", report, first_line, lo=0, hi=U32_MAX)
+        _expect_int(init, "center_radius", "init", report, first_line, lo=0, hi=255)
         # 注意：init.teams 是 TeamInfo 数组（不是队伍数量字段）。队伍数 = 数组长度，
         # 这是协议里的一个容易误解的点：没有单独的 teams 计数，避免两处数字打架。
         teams_list = init.get("teams")
         teams = len(teams_list) if isinstance(teams_list, list) else 0
-        map_obj = init.get("map") if isinstance(init.get("map"), dict) else {}
+        map_raw = init.get("map")
+        map_obj = map_raw if isinstance(map_raw, dict) else {}
+        if "map" in init and not isinstance(map_raw, dict):
+            report.error(first_line, "init.map 必须是对象")
         _require(map_obj, ("width", "height", "map_gen_version", "terrain"), report, first_line, "init.map")
+        _expect_int(map_obj, "map_gen_version", "init.map", report, first_line, lo=0, hi=U32_MAX)
+        if _is_int(init.get("map_gen_version")) and _is_int(map_obj.get("map_gen_version")) \
+                and init["map_gen_version"] != map_obj["map_gen_version"]:
+            report.error(first_line,
+                         f"init.map.map_gen_version={map_obj['map_gen_version']} "
+                         f"与顶层 map_gen_version={init['map_gen_version']} 不一致")
         width = map_obj.get("width", 0)
         height = map_obj.get("height", 0)
         terrain = map_obj.get("terrain")
-        if not _is_int(width) or not _is_int(height) or width <= 0 or height <= 0:
+        if not _is_int(width) or not _is_int(height) or not (1 <= width <= 65535) \
+                or not (1 <= height <= 65535):
             report.error(first_line, f"地图尺寸非法：{width}×{height}")
             width = height = 0
         if not isinstance(terrain, list):
@@ -253,20 +350,31 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
             report.error(first_line, "init.teams 必须是非空数组（每个元素是一支队伍，长度即队伍数）")
         else:
             seen_teams = set()
-            for info in teams_list:
+            for info_index, info in enumerate(teams_list):
                 if not isinstance(info, dict):
                     report.error(first_line, f"init.teams 的元素必须是对象：{info!r}")
                     continue
                 _require(info, ("team_id", "base_x", "base_y"), report, first_line, "init.teams[]")
                 tid = info.get("team_id")
+                if "team_id" in info and not _is_int(tid):
+                    report.error(first_line,
+                                 f"init.teams[{info_index}].team_id 必须是整数，得到 {tid!r}")
                 if _is_int(tid):
                     if tid in seen_teams:
                         report.error(first_line, f"init.teams 里 team_id={tid} 重复")
                     seen_teams.add(tid)
-                    if not (0 <= tid < teams):
+                    if not (0 <= tid < teams) or tid > 255:
                         report.error(first_line, f"team_id={tid} 超出 teams={teams}")
-                if _is_int(info.get("base_x")) and _is_int(info.get("base_y")) and width and height:
+                if "ai_name" in info and not isinstance(info["ai_name"], str):
+                    report.error(first_line,
+                                 f"init.teams[{info_index}].ai_name 必须是字符串，得到 {info['ai_name']!r}")
+                bx_ok = _expect_int(info, "base_x", "init.teams[]", report, first_line,
+                                    lo=I32_MIN, hi=I32_MAX)
+                by_ok = _expect_int(info, "base_y", "init.teams[]", report, first_line,
+                                    lo=I32_MIN, hi=I32_MAX)
+                if bx_ok and by_ok and width and height:
                     bx, by = info["base_x"], info["base_y"]
+                    # [BUG-ATTACK-022] 复现：docs/replay-format.md §8 声称可通过本校验器的最小示例（5×5、base=(2,4)）实际被此处判"阵营区左上角越界"退出 1；问题：文档示例与校验器契约矛盾；严重级别：P3
                     if not (0 <= bx <= width - 3 and 0 <= by <= height - 3):
                         report.error(first_line, f"阵营区左上角 ({bx},{by}) 越界，3×3 放不下")
                     elif isinstance(terrain, list) and len(terrain) == width * height and _is_int(tid):
@@ -332,11 +440,20 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
             if not isinstance(unit, dict):
                 report.error(line_no, f"单位必须是对象：{unit!r}")
                 continue
+            # [BUG-ATTACK-012][已修复] 复现：unit.hp/respawn_timer 为字符串、team_id 为数组、end.kills 为 ["a","b"] 时仍 0 error 通过；问题：大量必填字段只查存在不查类型/范围；严重级别：P2
             if not _require(unit, ("id", "team", "x", "y", "hp", "alive", "respawn_timer",
                                    "carrying_flag", "attacked_this_turn"),
                             report, line_no, "unit"):
                 continue
             uid = unit.get("id")
+            _expect_int(unit, "id", "unit", report, line_no, lo=0, hi=U32_MAX)
+            _expect_int(unit, "team", "unit", report, line_no, lo=0, hi=255)
+            _expect_int(unit, "hp", "unit", report, line_no, lo=0, hi=3)
+            _expect_int(unit, "respawn_timer", "unit", report, line_no, lo=0, hi=U32_MAX)
+            _expect_int(unit, "carrying_flag", "unit", report, line_no,
+                        lo=0, hi=U32_MAX, nullable=True)
+            if not isinstance(unit.get("attacked_this_turn"), bool):
+                report.error(line_no, f"单位 {uid} 的 attacked_this_turn 必须是布尔值")
             if _is_int(uid):
                 if uid in unit_ids:
                     report.error(line_no, f"单位 id={uid} 在同一帧内重复")
@@ -345,12 +462,11 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
                 report.error(line_no, f"单位 {uid} 的 team={unit['team']} 超出队伍数 {teams}")
             if not isinstance(unit.get("alive"), bool):
                 report.error(line_no, f"单位 {uid} 的 alive 必须是布尔值")
-            if _is_int(unit.get("hp")) and not (0 <= unit["hp"] <= 3):
-                report.error(line_no, f"单位 {uid} 的 hp={unit['hp']} 超出 0..=3")
             if _is_int(unit.get("hp")) and isinstance(unit.get("alive"), bool):
                 if unit["alive"] and unit["hp"] == 0:
                     report.error(line_no, f"单位 {uid} 标记存活但 hp=0")
-                if unit["alive"] and unit["respawn_timer"] != 0:
+                if unit["alive"] and _is_int(unit.get("respawn_timer")) \
+                        and unit["respawn_timer"] != 0:
                     report.warn(line_no, f"单位 {uid} 存活但 respawn_timer={unit['respawn_timer']}")
             _check_coord(unit, "x", "y", width, height, report, line_no, f"单位 {uid}")
             # 存活单位必须站在可通行地形上：墙/虚空上出现活单位一定是引擎 bug
@@ -376,23 +492,27 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
                 continue
             if not _require(flag, ("id", "x", "y", "carrier"), report, line_no, "flag"):
                 continue
+            _expect_int(flag, "id", "flag", report, line_no, lo=0, hi=U32_MAX)
             _check_coord(flag, "x", "y", width, height, report, line_no, f"旗 {flag.get('id')}")
             carrier = flag.get("carrier")
+            carrier_ok = _expect_int(flag, "carrier", "flag", report, line_no,
+                                     lo=0, hi=U32_MAX, nullable=True)
             if carrier is not None:
-                holder = units_by_id.get(carrier)
-                if holder is None:
-                    report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 不在单位列表中")
-                else:
-                    if (holder.get("x"), holder.get("y")) != (flag.get("x"), flag.get("y")):
-                        report.error(line_no, f"旗 {flag.get('id')} 被携带，但其坐标 "
-                                              f"({flag.get('x')},{flag.get('y')}) 与携带者 "
-                                              f"{carrier} 的坐标 "
-                                              f"({holder.get('x')},{holder.get('y')}) 不一致")
-                    if holder.get("carrying_flag") != flag.get("id"):
-                        report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 的 "
-                                              f"carrying_flag={holder.get('carrying_flag')!r} 不匹配")
-                if carrier in units_by_id and units_by_id[carrier].get("alive") is False:
-                    report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 已死亡")
+                if carrier_ok:
+                    holder = units_by_id.get(carrier)
+                    if holder is None:
+                        report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 不在单位列表中")
+                    else:
+                        if (holder.get("x"), holder.get("y")) != (flag.get("x"), flag.get("y")):
+                            report.error(line_no, f"旗 {flag.get('id')} 被携带，但其坐标 "
+                                                  f"({flag.get('x')},{flag.get('y')}) 与携带者 "
+                                                  f"{carrier} 的坐标 "
+                                                  f"({holder.get('x')},{holder.get('y')}) 不一致")
+                        if holder.get("carrying_flag") != flag.get("id"):
+                            report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 的 "
+                                                  f"carrying_flag={holder.get('carrying_flag')!r} 不匹配")
+                    if carrier in units_by_id and units_by_id[carrier].get("alive") is False:
+                        report.error(line_no, f"旗 {flag.get('id')} 的携带者 {carrier} 已死亡")
 
         bombs = obj.get("bombs")
         if not isinstance(bombs, list):
@@ -404,6 +524,10 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
                 continue
             if not _require(bomb, ("id", "x", "y", "team", "timer", "radius"), report, line_no, "bomb"):
                 continue
+            _expect_int(bomb, "id", "bomb", report, line_no, lo=0, hi=U32_MAX)
+            _expect_int(bomb, "team", "bomb", report, line_no, lo=0, hi=255)
+            _expect_int(bomb, "timer", "bomb", report, line_no, lo=0, hi=255)
+            _expect_int(bomb, "radius", "bomb", report, line_no, lo=0, hi=255)
             _check_coord(bomb, "x", "y", width, height, report, line_no, f"炸弹 {bomb.get('id')}")
             if _is_int(bomb.get("timer")) and bomb["timer"] not in (1, 2):
                 report.error(line_no, f"炸弹 {bomb.get('id')} 的 timer={bomb['timer']}，"
@@ -422,11 +546,30 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
     if last.get("type") == "end":
         _require(last, ("match_index", "seed", "map_gen_version", "ticks", "scores", "kills",
                         "deaths", "winner", "ai_names"), report, last_line, "end")
+        _expect_int(last, "match_index", "end", report, last_line, lo=0, hi=U32_MAX)
+        _expect_int(last, "seed", "end", report, last_line, lo=0, hi=U64_MAX)
+        _expect_int(last, "map_gen_version", "end", report, last_line, lo=0, hi=U32_MAX)
+        _expect_int(last, "ticks", "end", report, last_line, lo=0, hi=U32_MAX)
+        if _is_int(last.get("map_gen_version")) and _is_int(init.get("map_gen_version")) \
+                and last["map_gen_version"] != init["map_gen_version"]:
+            report.error(last_line,
+                         f"end.map_gen_version={last['map_gen_version']} 与 init 的 "
+                         f"map_gen_version={init['map_gen_version']} 不一致")
         teams = teams or len(last.get("scores") or [])
         for key in ("scores", "kills", "deaths", "ai_names"):
             value = last.get(key)
-            if isinstance(value, list) and teams and len(value) != teams:
+            if not isinstance(value, list):
+                report.error(last_line, f"end.{key} 必须是数组，得到 {type(value).__name__}")
+                continue
+            if teams and len(value) != teams:
                 report.error(last_line, f"end.{key} 长度 {len(value)} ≠ teams={teams}")
+            if key in ("scores", "kills", "deaths"):
+                if any(not _is_int(item) for item in value):
+                    report.error(last_line, f"end.{key} 必须全为整数：{value!r}")
+                elif key in ("kills", "deaths") and any(item < 0 for item in value):
+                    report.error(last_line, f"end.{key} 不能包含负数：{value!r}")
+            elif any(not isinstance(item, str) for item in value):
+                report.error(last_line, f"end.ai_names 必须全为字符串：{value!r}")
         winner = last.get("winner")
         if winner is not None and (not _is_int(winner) or (teams and not (0 <= winner < teams))):
             report.error(last_line, f"end.winner={winner!r} 非法（应为 null 或 0..teams-1）")

@@ -20,6 +20,7 @@ use protocol::{
 };
 
 use crate::ai::{MapView, ObsUnit, Observation};
+use crate::config::SimError;
 use crate::{MatchConfig, RulesConfig};
 
 /// 内部单位状态。
@@ -35,6 +36,9 @@ pub(crate) struct Unit {
     pub alive: bool,
     /// 复活倒计时：`>0` 表示正在等待复活；存活单位恒为 0。
     pub respawn_timer: u32,
+    /// 进入死亡状态时的 tick；用于保证「死亡当 tick 不递减复活倒计时」
+    /// （docs/rules.md §2/§9：死亡后 10 tick 复活，死亡当 tick 到复活 tick 间隔为 10）。
+    pub died_tick: Option<u32>,
     /// 携带的旗 ID。
     pub carrying_flag: Option<EntityId>,
     /// 本 tick 是否已攻击过（每单位每 tick 至多攻击 1 次）。
@@ -130,7 +134,8 @@ pub(crate) struct GameState {
     pub bombs: Vec<Bomb>,
     /// 各队分数，下标即队伍 ID。
     pub scores: Vec<i32>,
-    /// 各队击杀数（只统计敌方击杀）。
+    /// 各队击杀数：所有 `by = Some(unit)` 的 HP 致死都记给致死者所属队伍
+    /// （含自炸/友伤，见 docs/rules.md §2）；`by = None` 的环境致死不计。
     pub kills: Vec<u32>,
     /// 各队死亡数。
     pub deaths: Vec<u32>,
@@ -148,22 +153,28 @@ impl GameState {
     /// 建局：每队 `units_per_team` 个单位，按行优先摆在己方 3×3 阵营区内。
     ///
     /// 单位 ID 全局从 1 开始递增（team0 → 1,2,3；team1 → 4,5,6；…），
-    /// 与 `samples/demo_2p.jsonl` 的约定一致。若 `units_per_team` 超过阵营格数（9），
-    /// 多余单位会被丢弃（`Sim::new` 校验地图时不会检查这条，属极端配置，记录注释即可）。
+    /// 与 `samples/demo_2p.jsonl` 的约定一致。`units_per_team` 必须在
+    /// `1..=base_size^2`（默认 1..=9，3×3 阵营容量）内，否则返回
+    /// [`SimError::BadUnitsPerTeam`]，绝不静默丢弃多余单位。
     ///
     /// 调用方必须保证 `map.base_of(team)` 对每个队伍都存在（`Sim::new` 已校验）。
-    pub fn new(teams: u8, rules: &RulesConfig, map: &MapData) -> Self {
+    pub fn new(teams: u8, rules: &RulesConfig, map: &MapData) -> Result<Self, SimError> {
         let size = rules.base_size_i32();
+        let max_units = (size * size) as usize;
+        if rules.units_per_team == 0 || rules.units_per_team as usize > max_units {
+            return Err(SimError::BadUnitsPerTeam {
+                got: rules.units_per_team,
+                max: max_units,
+            });
+        }
         let mut units = Vec::new();
         let mut next_id: EntityId = 1;
         for team in 0..teams {
             let base = map
                 .base_of(team)
                 .expect("Sim::new 已校验每个队伍都有阵营区");
+            // [BUG-REVIEW-006][已修复] 位置 crates/sim/src/state.rs:164 / 问题：units_per_team > base_size^2(9) 时 break 静默丢弃多余单位，CLI 接受 --units-per-team 10 但每队只有 9 个，manifest 与实际不符 / 严重级别：P2
             for slot in 0..rules.units_per_team as i32 {
-                if slot >= size * size {
-                    break;
-                }
                 // 行优先：先填满阵营区第一行，再第二行……保证布局稳定、可复现。
                 let pos = Coord::new(base.x + slot % size, base.y + slot / size);
                 units.push(Unit {
@@ -173,6 +184,7 @@ impl GameState {
                     hp: rules.unit_max_hp,
                     alive: true,
                     respawn_timer: 0,
+                    died_tick: None,
                     carrying_flag: None,
                     attacked_this_turn: false,
                     // 初始 AP 为 0：tick 1 的第 1 阶段会统一重置为 ap_per_unit。
@@ -182,7 +194,7 @@ impl GameState {
                 next_id += 1;
             }
         }
-        Self {
+        Ok(Self {
             units,
             flags: Vec::new(),
             bombs: Vec::new(),
@@ -193,7 +205,7 @@ impl GameState {
             events: Vec::new(),
             next_flag_id: 1,
             next_bomb_id: 1,
-        }
+        })
     }
 
     /// 进入新 tick（规则 §9 第 1 步）：清空事件、重置行动状态。
@@ -230,9 +242,13 @@ impl GameState {
         self.units.iter().position(|u| u.alive && u.pos == pos)
     }
 
-    /// 该格上的旗下标（不论是否被携带）。
+    /// 该格上**在地面上的**旗下标（`carrier == None`）。
+    /// 被携带的旗不占用地面格：它跟随携带者（内部 `Flag.pos` 也会在拾取/移动时同步），
+    /// 因此刷旗/掉旗候选只应被地面上的旗排除。
     pub fn flag_at(&self, pos: Coord) -> Option<usize> {
-        self.flags.iter().position(|f| f.pos == pos)
+        self.flags
+            .iter()
+            .position(|f| f.carrier.is_none() && f.pos == pos)
     }
 
     /// 该格上是否有炸弹（炸弹可堆叠，只需要 bool）。
@@ -265,6 +281,16 @@ impl GameState {
 
     pub fn push_event(&mut self, event: GameEvent) {
         self.events.push(event);
+    }
+
+    /// 单位移动后同步它携带的旗坐标，保持内部 `Flag.pos == 携带者位置` 的不变式
+    /// （协议 `FlagView` 也要求携带时坐标等于携带者）。
+    pub fn sync_carried_flag_pos(&mut self, carrier: EntityId, pos: Coord) {
+        for flag in &mut self.flags {
+            if flag.carrier == Some(carrier) {
+                flag.pos = pos;
+            }
+        }
     }
 
     /// 某队存活单位数（`all_dead_loses` 与测试使用）。
@@ -302,6 +328,7 @@ impl GameState {
                 unit.hp = hp;
                 unit.pos = pos;
                 unit.respawn_timer = 0;
+                unit.died_tick = None;
                 unit.ap_left = 0;
                 unit.attacked_this_turn = false;
                 unit.last_damage_by = None;
@@ -319,8 +346,9 @@ impl GameState {
     /// 一致地处理「掉旗、击杀计数、`unit_died` 事件」，否则很容易出现
     /// 「被炸弹炸死不掉旗」这类不对称 bug。
     ///
-    /// * `by`：造成致命伤的单位（可能是自己），用于击杀统计与事件；
-    /// * 击杀只在 `by` 属于**敌方**时计入（`kills` 只统计敌方击杀，见 `MatchResult.kills`）；
+    /// * `by`：造成致命伤的单位（可能是自己/队友），用于击杀统计与事件；
+    /// * 凡 `by = Some` 都按规则 §2 给致死者所属队伍记击杀（含自炸/友伤）；
+    ///   `by = None`（虚空/环境致死）不计任何队伍击杀；
     /// * 携带的旗交给 `flag::drop_carried_flag` 按规则 §6 处理（3×3 → 5×5 → 中心区域 → 掉线）。
     pub fn kill_unit(
         &mut self,
@@ -338,12 +366,14 @@ impl GameState {
         }
         let team = self.units[index].team;
         let pos = self.units[index].pos;
+        let tick = self.tick;
         let carried = self.units[index].carrying_flag.take();
         {
             let unit = &mut self.units[index];
             unit.hp = 0;
             unit.alive = false;
             unit.respawn_timer = rules.respawn_ticks;
+            unit.died_tick = Some(tick);
             unit.ap_left = 0;
             unit.attacked_this_turn = false;
             unit.last_damage_by = by;
@@ -351,13 +381,13 @@ impl GameState {
         if let Some(slot) = self.deaths.get_mut(team as usize) {
             *slot += 1;
         }
+        // [BUG-REVIEW-001][已修复] 位置 crates/sim/src/state.rs:357 / 问题：击杀只在 killer_team != team 时计数，自炸/友伤按 rules §2/§4 也应记给放炸弹队伍；实测全自炸局 kills 全 0 / 严重级别：P1
+        // [BUG-ATTACK-001][已修复] 复现：30 局 random vs random 同队炸弹致死 1054 次但 end.kills 全 0；问题：击杀只在 killer_team != team 时计数，与 rules.md §2「炸弹击杀含自炸/友伤」矛盾；严重级别：P1
         if let Some(killer) = by {
             let killer_team = self.unit(killer).map(|u| u.team);
             if let Some(killer_team) = killer_team {
-                if killer_team != team {
-                    if let Some(slot) = self.kills.get_mut(killer_team as usize) {
-                        *slot += 1;
-                    }
+                if let Some(slot) = self.kills.get_mut(killer_team as usize) {
+                    *slot += 1;
                 }
             }
         }

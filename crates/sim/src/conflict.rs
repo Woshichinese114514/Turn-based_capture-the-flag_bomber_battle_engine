@@ -133,6 +133,8 @@ pub(crate) fn resolve_moves(
             if let Some(unit) = state.unit_mut(unit_id) {
                 unit.pos = intents[index].to;
             }
+            // 携带中的旗内部坐标跟随单位（保持 Flag.pos == 携带者位置的不变式）。
+            state.sync_carried_flag_pos(unit_id, intents[index].to);
             // 移动成功消耗 1 AP（规则 §2）。收集阶段只检查了「AP ≥ 1」，
             // 真正的扣费在这里发生，且必须在改坐标之后 —— `spend_ap` 会再次
             // 校验单位可用性，顺序反过来也不会出错，但先落地再扣费更好读。
@@ -253,9 +255,9 @@ fn terrain_rejection(map: &MapData, team: TeamId, to: Coord) -> Option<String> {
 ///
 /// 直接调 `GameState::kill_unit(victim, by = None, ..)`，于是掉旗、`deaths + 1`、
 /// `unit_died` 事件、复活倒计时全部与「被炸死」走同一条路径，不会有第二份死亡逻辑。
-/// `by = None` 表示「环境致死」：`kills` 只统计敌方击杀，所以谁也不会因为
-/// 「把对手逼进虚空」而得分 —— 这一点是刻意的，避免出现「推人下坑拿人头」的
-/// 未定义玩法（引擎目前也没有击退机制）。
+/// `by = None` 表示「环境致死」：按 rules §2，`by = None` 不计任何队伍击杀，
+/// 所以谁也不会因为「把对手逼进虚空」而得分 —— 这一点是刻意的，避免出现
+/// 「推人下坑拿人头」的未定义玩法（引擎目前也没有击退机制）。
 ///
 /// 注意它与「墙」的另一个区别：虚空**不会**被 `is_walkable` 认为可站，
 /// 所以旗不会掉在虚空、旗也不会刷在虚空（`flag.rs` 用 `is_walkable` 选候选格）。

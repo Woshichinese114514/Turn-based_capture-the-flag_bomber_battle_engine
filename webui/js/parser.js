@@ -217,6 +217,9 @@
         text: '未找到 init 行（文件开头可能已损坏）：地图尺寸与队伍信息缺失，已按 15×15 空地图兜底渲染。'
       });
     }
+    if (init.map.sizeIssue) {
+      warnings.push({ level: 'warn', text: init.map.sizeIssue });
+    }
     // 地形长度不符：补齐/截断都要警告（规范 §7 明确要求「用 Empty 补齐缺失部分」）。
     if (init.map.terrainLengthMismatch) {
       warnings.push({
@@ -317,10 +320,35 @@
     var o = (raw && typeof raw === 'object') ? raw : null;
     var mapRaw = o && o.map && typeof o.map === 'object' ? o.map : {};
 
-    var width = QFR.num(mapRaw.width, 15);
-    var height = QFR.num(mapRaw.height, 15);
-    if (width <= 0) width = 15;
-    if (height <= 0) height = 15;
+    // [BUG-REVIEW-011][已修复] 位置 webui/js/parser.js:329 / 问题：width/height 未限制整数与上限，损坏/恶意回放设 width=1e9 会让 width*height 循环耗尽内存/卡死页面，违反「畸形输入不能白屏/卡死」 / 严重级别：P2
+    // [BUG-ATTACK-003][已修复] 复现：init.map.width=100000,height=100000 的短回放使 normalizeInit 循环超时/耗尽内存（node 0.5s 被 KILL），width=2.5 也被接受；问题：地图尺寸未做整数与合理上限校验；严重级别：P1
+    var minDim = 1;
+    var maxDim = QFR.MAX_MAP_DIM || 65535;
+    var maxCells = QFR.MAX_MAP_CELLS || (1 << 22);
+    var widthRaw = mapRaw.width;
+    var heightRaw = mapRaw.height;
+    function readDim(raw) {
+      if (raw === undefined) return { value: 15, ok: true };
+      var valid = typeof raw === 'number' && isFinite(raw) && Math.floor(raw) === raw &&
+        raw >= minDim && raw <= maxDim;
+      return { value: valid ? raw : 15, ok: valid };
+    }
+    var dimW = readDim(widthRaw);
+    var dimH = readDim(heightRaw);
+    var width = dimW.value;
+    var height = dimH.value;
+    var sizeIssue = null;
+    if (!dimW.ok || !dimH.ok) {
+      sizeIssue = '地图尺寸非法（width=' + String(widthRaw) + ', height=' + String(heightRaw) +
+        '，要求 1..=' + maxDim + ' 的整数），已回退为 15×15。';
+      width = 15;
+      height = 15;
+    } else if (width * height > maxCells) {
+      sizeIssue = '地图尺寸过大（width=' + width + ', height=' + height + '，共 ' +
+        (width * height) + ' 格超过上限 ' + maxCells + ' 格），已回退为 15×15。';
+      width = 15;
+      height = 15;
+    }
 
     // 地形：长度不符时补齐/截断 + 记录异常编码（都只警告，不抛异常）。
     var terrainIn = QFR.arr(mapRaw.terrain);
@@ -354,7 +382,8 @@
         map_gen_version: QFR.num(mapRaw.map_gen_version, null),
         terrain: terrain,
         terrainLengthMismatch: terrainIn.length !== width * height,
-        terrainRawLength: terrainIn.length
+        terrainRawLength: terrainIn.length,
+        sizeIssue: sizeIssue
       },
       teams: teams,
       max_ticks: QFR.num(o && o.max_ticks, 0),

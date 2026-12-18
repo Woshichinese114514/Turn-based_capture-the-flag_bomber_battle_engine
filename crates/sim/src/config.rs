@@ -196,4 +196,7 @@ pub enum SimError {
     /// 生成出的地图数据自校验失败（地形长度、阵营区地形等）。
     #[error("地图数据非法：{0}")]
     BadMap(String),
+    /// 每队单位数超出阵营区容量（`base_size^2`）或为 0。
+    #[error("--units-per-team / rules.units_per_team 必须在 1..={max} 之间（阵营区最多容纳 {max} 个单位），得到 {got}")]
+    BadUnitsPerTeam { got: u8, max: usize },
 }

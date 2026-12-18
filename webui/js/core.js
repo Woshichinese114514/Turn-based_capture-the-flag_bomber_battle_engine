@@ -39,6 +39,11 @@
     MAX_TEAM_CODE: 6 // 2..4 队时最大编码是 3+3=6；超出按「未知地形」兜底
   };
 
+  // 地图尺寸安全上限（与 Rust mapgen::MAX_CELLS = 1 << 22、协议 u16 宽度对齐）：
+  // 归一化 parse 时必须先检查这两个上限，防止损坏/恶意回放把归一化循环与内存拖垮。
+  QFR.MAX_MAP_DIM = 65535;      // 协议 width/height 为 u16
+  QFR.MAX_MAP_CELLS = 1 << 22;  // 4,194,304 格（与 mapgen::MAX_CELLS 一致）
+
   /* ----------------------------- 队伍配色 ---------------------------------- */
 
   // Okabe–Ito 8 色定量调色板的前 4 个（本项目 MAX_TEAMS = 4）。
@@ -103,7 +108,15 @@
       if (!pairs[i]) continue;
       var eq = pairs[i].indexOf('=');
       var key = eq >= 0 ? pairs[i].slice(0, eq) : pairs[i];
-      if (decodeURIComponent(key) !== name) continue;
+      // [BUG-REVIEW-012][已修复] 位置 webui/js/core.js:106 / 问题：key 的 decodeURIComponent 不在 try/catch 中，畸形百分号编码会让启动时 QFR.query('replay') 抛 URIError 导致页面初始化失败 / 严重级别：P2
+      // [BUG-ATTACK-008][已修复] 复现：URL 查询串 key 含畸形百分号编码（?%E0%A4%A=1）时 QFR.query('replay') 抛 URIError，boot 中断首屏无法加载；问题：只对 value 的 decodeURIComponent 做了 try/catch；严重级别：P2
+      var decodedKey;
+      try {
+        decodedKey = decodeURIComponent(key.replace(/\+/g, ' '));
+      } catch (e) {
+        decodedKey = key; // 畸形 key 按原串处理，绝不中断启动
+      }
+      if (decodedKey !== name) continue;
       var raw = eq >= 0 ? pairs[i].slice(eq + 1) : '';
       try {
         return decodeURIComponent(raw.replace(/\+/g, ' '));
@@ -125,5 +138,14 @@
 
   QFR.signalError = function (message) {
     global.__QFR_ERROR__ = String(message == null ? '未知错误' : message);
+  };
+
+  // 成功加载新回放时清除上一次失败留下的错误钩子（不残留旧的 __QFR_ERROR__）。
+  QFR.clearError = function () {
+    try {
+      delete global.__QFR_ERROR__;
+    } catch (e) {
+      global.__QFR_ERROR__ = undefined;
+    }
   };
 })(window);

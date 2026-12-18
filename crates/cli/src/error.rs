@@ -48,7 +48,7 @@ pub enum CliError {
     #[error("--max-ticks 必须至少为 1，得到 {0}")]
     BadMaxTicks(u32),
 
-    #[error("--units-per-team 必须至少为 1，得到 {0}")]
+    #[error("--units-per-team 必须在 1..=9 之间（每队单位数上限 = 3×3 阵营区容量），得到 {0}")]
     BadUnitsPerTeam(u8),
 
     #[error("评分参数非法：{0}")]
@@ -62,6 +62,20 @@ pub enum CliError {
 
     #[error("创建目录 {path} 失败：{source}")]
     CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("读取目录 {path} 失败：{source}")]
+    ReadDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("清理旧文件 {path} 失败：{source}")]
+    RemoveFile {
         path: PathBuf,
         #[source]
         source: std::io::Error,

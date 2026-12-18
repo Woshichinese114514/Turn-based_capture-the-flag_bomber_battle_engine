@@ -171,6 +171,9 @@ pub enum MapGenError {
     /// 兜底修路之后仍不连通（理论上不可达，保留以便早期暴露实现 bug）。
     #[error("连通性修复失败：{0}")]
     ConnectivityFailed(String),
+    /// 中心区域内没有任何合法刷旗格（可走且不属于任何阵营区）。
+    #[error("地图 {width}×{height} 的中心区域（半径 {radius}）没有可刷旗的空地（不能全被阵营格/墙/虚空占满）")]
+    CenterUnplayable { width: u16, height: u16, radius: u8 },
 }
 
 /// 按显式版本号生成地图。
@@ -208,7 +211,7 @@ pub fn generate_v1(spec: &MapSpec) -> Result<MapData, MapGenError> {
             center,
             spec.center_radius,
             &bases,
-        );
+        )?;
         if is_connected(
             &terrain,
             spec.width,
@@ -236,7 +239,7 @@ pub fn generate_v1(spec: &MapSpec) -> Result<MapData, MapGenError> {
                 center,
                 spec.center_radius,
                 &bases,
-            );
+            )?;
             for base in &bases {
                 carve_path(&mut t, spec.width, spec.height, base_center(*base), center);
             }
@@ -406,11 +409,12 @@ fn carve_bases(terrain: &mut [Terrain], width: u16, bases: &[Coord]) {
     }
 }
 
-/// 第 3 步：确保中心区域至少有一个可站人的格子。
+/// 第 3 步：确保中心区域至少有一个**合法刷旗格**（可走且不属于任何阵营区）。
 ///
-/// 中心区全是墙/虚空时整局都不会有旗，游戏直接失去意义。这里只做最小干预：
-/// 优先把地图中心格改成 `Empty`；若它落在阵营区内（极小地图才可能），
-/// 就挑中心区里第一个非阵营格。
+/// 中心区全是墙/虚空、或者只剩阵营格时整局都不会有旗，游戏直接失去意义。
+/// 这里只做最小干预：优先把地图中心格改成 `Empty`；若它落在阵营区内（极小地图才可能），
+/// 就挑中心区里第一个非阵营格。若中心区内根本没有非阵营格，则返回
+/// [`MapGenError::CenterUnplayable`]（不能生成整局无旗的地图）。
 fn ensure_center_walkable(
     terrain: &mut [Terrain],
     width: u16,
@@ -418,25 +422,26 @@ fn ensure_center_walkable(
     center: Coord,
     radius: u8,
     bases: &[Coord],
-) {
+) -> Result<(), MapGenError> {
     let w = width as i32;
     let h = height as i32;
     let r = radius as i32;
 
+    // [BUG-REVIEW-005][已修复] 位置 crates/mapgen/src/lib.rs:432 / 问题：ensure_center_walkable 把 TeamBase 当作可用中心格提前返回；8×8 3 队 wall=100 实测中心区只有阵营格、无可刷旗格，整局永远无旗 / 严重级别：P2
     let mut has_walkable = false;
     'scan: for y in 0..h {
         for x in 0..w {
             if (x - center.x).abs() + (y - center.y).abs() > r {
                 continue;
             }
-            if terrain[(y * w + x) as usize].is_walkable() {
+            if terrain[(y * w + x) as usize].is_walkable() && !in_any_base_rect(x, y, bases) {
                 has_walkable = true;
                 break 'scan;
             }
         }
     }
     if has_walkable {
-        return;
+        return Ok(());
     }
 
     if center.x >= 0
@@ -446,7 +451,7 @@ fn ensure_center_walkable(
         && !in_any_base_rect(center.x, center.y, bases)
     {
         terrain[(center.y * w + center.x) as usize] = Terrain::Empty;
-        return;
+        return Ok(());
     }
     for y in 0..h {
         for x in 0..w {
@@ -455,10 +460,15 @@ fn ensure_center_walkable(
             }
             if !in_any_base_rect(x, y, bases) {
                 terrain[(y * w + x) as usize] = Terrain::Empty;
-                return;
+                return Ok(());
             }
         }
     }
+    Err(MapGenError::CenterUnplayable {
+        width,
+        height,
+        radius,
+    })
 }
 
 /// 第 4 步：BFS 校验「每个阵营区 → 中心区域」连通。
@@ -733,22 +743,70 @@ mod tests {
                     }
                 }
                 let mut center_cells = 0usize;
-                let mut any_walkable_in_center = false;
+                let mut any_flag_cell_in_center = false;
                 for y in 0..map.height as i32 {
                     for x in 0..map.width as i32 {
                         if !map.in_center_region(x, y) {
                             continue;
                         }
                         center_cells += 1;
-                        if !map.blocks_sight(x, y) {
-                            any_walkable_in_center = true;
+                        // 合法刷旗格 = 安全可站且不属于任何阵营区（docs/rules.md §5）。
+                        if map.is_walkable(x, y) && map.in_any_base(x, y).is_none() {
+                            any_flag_cell_in_center = true;
                         }
                     }
                 }
                 assert!(center_cells > 0, "中心区域必须至少有一格");
-                assert!(any_walkable_in_center, "中心区域不能全是墙");
+                assert!(
+                    any_flag_cell_in_center,
+                    "中心区域必须至少有一个可走的非阵营格（否则整局不能刷旗）"
+                );
             }
         }
+    }
+
+    /// 极小地图 + 100% 墙密度也必须保证中心区存在合法刷旗格（不能静默生成无旗地图）。
+    #[test]
+    fn tiny_full_wall_map_still_has_a_legal_flag_cell() {
+        let map = generate(&MapSpec {
+            seed: 7,
+            width: 8,
+            height: 8,
+            teams: 3,
+            wall_density_percent: 100,
+            void_density_percent: 0,
+            ..Default::default()
+        })
+        .expect("8×8 3 队默认中心半径应可生成");
+        let mut flag_cells = Vec::new();
+        for y in 0..map.height as i32 {
+            for x in 0..map.width as i32 {
+                if map.in_center_region(x, y)
+                    && map.is_walkable(x, y)
+                    && map.in_any_base(x, y).is_none()
+                {
+                    flag_cells.push(Coord::new(x, y));
+                }
+            }
+        }
+        assert!(!flag_cells.is_empty(), "8×8 3 队 wall=100 不得生成无可刷旗格的地图");
+        assert_bases_connect_to_center(&map);
+    }
+
+    /// 中心区完全没有非阵营格时（8×8 3 队且 center_radius=0，中心格落在阵营区内）
+    /// 必须明确返回 MapGenError，而不是生成一张永远无旗的图。
+    #[test]
+    fn center_region_without_any_non_base_cell_is_rejected() {
+        let err = generate(&MapSpec {
+            seed: 7,
+            width: 8,
+            height: 8,
+            teams: 3,
+            center_radius: 0,
+            ..Default::default()
+        })
+        .expect_err("中心区只有阵营格时必须失败");
+        assert!(matches!(err, MapGenError::CenterUnplayable { .. }), "{err}");
     }
 
     // ---- 测试 4：非法输入返回 Err（不 panic） ----

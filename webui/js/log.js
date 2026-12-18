@@ -178,7 +178,10 @@
   function eventText(event, accessors, frame) {
     var type = QFR.str(event && event.type, 'unknown');
     var ctx = makeContext(accessors, frame);
-    var renderer = EVENT_RENDERERS[type];
+    // [BUG-ATTACK-006][已修复] 复现：事件 type="hasOwnProperty"/"toString"/"valueOf" 时 eventText 抛 TypeError（"constructor" 返回空文本），未知事件应原样显示；问题：用原型链查 EVENT_RENDERERS 未做 hasOwnProperty；严重级别：P2
+    var renderer = Object.prototype.hasOwnProperty.call(EVENT_RENDERERS, type)
+      ? EVENT_RENDERERS[type] : null;
+    if (typeof renderer !== 'function') renderer = null;
     if (!renderer) {
       // 未知事件：显示原始类型名 + 关键字段的紧凑摘要（不是 JSON 原文），便于调试新协议。
       var keys = [];

@@ -44,6 +44,9 @@ CONFLICT = "move_conflict"
 ILLEGAL = "illegal_action"
 DIED = "unit_died"
 
+# 汇总统计固定包含的键（0 份回放时也全部初始化为 0，避免打印时 KeyError）。
+TOTAL_KEYS = ("conflicts", "illegal", "moves", "backtracks", "stalls", "void_falls", "bad_lines")
+
 
 def iter_replay_files(run_dir: str):
     """按文件名排序返回 `replays/*.jsonl`（排序保证报告可复现）。"""
@@ -72,6 +75,11 @@ def load_replay(path: str):
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:
+                bad += 1
+                continue
+            # [BUG-REVIEW-014][已修复] 位置 tools/analyze_ai.py:77 / 问题：只捕获 JSONDecodeError，合法但非对象的 JSON 行（如 [1,2,3]）会让 row.get 抛 AttributeError 使分析器崩溃 / 严重级别：P2
+            # [BUG-ATTACK-016][已修复] 复现：replays/*.jsonl 含一行合法 JSON 数组 [1,2,3] 时 row.get 抛 AttributeError，违反"畸形行跳过不崩溃"；问题：json.loads 结果未检查是 dict；严重级别：P2
+            if not isinstance(row, dict):
                 bad += 1
                 continue
             kind = row.get("type")
@@ -233,12 +241,12 @@ def main() -> int:
 
     report = {"runs": []}
     for run_dir in args.runs:
-        run = {"dir": run_dir, "replays": 0, "by_ai": {}, "totals": Counter()}
+        run = {"dir": run_dir, "replays": 0, "by_ai": {}, "totals": Counter({k: 0 for k in TOTAL_KEYS})}
         agg = defaultdict(Counter)
         for path in iter_replay_files(run_dir):
             result = analyze_replay(path)
             run["replays"] += 1
-            for key in ("conflicts", "illegal", "moves", "backtracks", "stalls", "void_falls", "bad_lines"):
+            for key in TOTAL_KEYS:
                 # 只累加总计数；**不要**动 `agg`——`agg` 按 AI 名字分桶，
                 # 混进指标名会让报告里冒出「conflicts」这种假 AI（第一版就是这么错的）。
                 run["totals"][key] += result[key]
@@ -251,15 +259,16 @@ def main() -> int:
                 # 不再按队伍数平摊——平摊会把同一个 AI 的指标印成一模一样（第一版的问题）。
                 for key in ("conflicts", "illegal", "moves", "backtracks", "stalls", "void_falls"):
                     bucket[key] += result["per_team"][index][key]
+                # [BUG-REVIEW-013][已修复] 位置 tools/analyze_ai.py:255 / 问题：同一 AI 名占多槽时用 team_names.index(name) 取分并只按名字比较胜负，导致同局被重复计入胜场/分数；实测两槽同名 wins=2、win_rate=1.0、avg_score 错误 / 严重级别：P2
+                # [BUG-ATTACK-004][已修复] 复现：vanguard 同占两槽跑 12 局，summary wins=10/avg_score=5.667，本工具 wins=20/avg_score=5.75；问题：team_names.index(name) 取分且按名字判 winner，重名 AI 胜场/均分被重复计入；严重级别：P2
+                # 按「当前槽位 index」归属分数与胜负（同名 AI 多槽时每槽名只计自己那一份）。
                 if result["scores"]:
-                    idx = result["team_names"].index(name)
-                    if idx < len(result["scores"]):
-                        bucket["score_sum"] += result["scores"][idx]
-                if result["winner"] is not None and result["winner"] < len(result["team_names"]):
-                    if result["team_names"][result["winner"]] == name:
-                        bucket["wins"] += 1
-                elif result["winner"] is None:
+                    if index < len(result["scores"]):
+                        bucket["score_sum"] += result["scores"][index]
+                if result["winner"] is None:
                     bucket["draws"] += 1
+                elif result["winner"] == index:
+                    bucket["wins"] += 1
         for name, bucket in sorted(agg.items()):
             appearances = max(1, bucket["appearances"])
             run["by_ai"][name] = {
@@ -285,6 +294,7 @@ def main() -> int:
     for run in report["runs"]:
         print(f"== {run['dir']}（{run['replays']} 份回放）")
         totals = run["totals"]
+        # [BUG-ATTACK-015][已修复] 复现：对 --replay-sample none 的输出目录或不存在目录运行时在下方 format(**totals) 抛 KeyError: 'moves'；问题：0 份回放时 totals 未初始化各键；严重级别：P2
         print(
             "   合计: 移动 {moves} / 冲突 {conflicts} / 非法 {illegal} / 横跳 {backtracks} / 停顿 {stalls} / 掉虚空 {void_falls}".format(
                 **totals

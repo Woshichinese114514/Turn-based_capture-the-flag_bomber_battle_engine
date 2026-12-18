@@ -32,7 +32,9 @@ pub const MAX_TEAMS: u8 = 4;
 pub const TERRAIN_CODE_EMPTY: u8 = 0;
 /// 地形编码：墙（阻挡移动、阻挡视线、阻挡炸弹爆炸传播）。
 pub const TERRAIN_CODE_WALL: u8 = 1;
-/// 地形编码：虚空（不可通行、不可放置任何东西、旗不会掉在此）。
+// [BUG-REVIEW-021][已修复] 位置 crates/protocol/src/types.rs:35 / 问题：常量注释仍写 Void「不可通行」，与 rules_version 2 及 Terrain::can_be_entered（虚空可进入致死）矛盾；同类过时注释还有 result.rs:31「只统计敌方击杀」 / 严重级别：P3
+/// 地形编码：虚空（`rules_version >= 2` 下**可进入但踏入即死**；不可放置任何东西、
+/// 旗不会掉/刷在此、不会在此复活，不阻挡视线与炸弹传播）。
 pub const TERRAIN_CODE_VOID: u8 = 2;
 /// 阵营格的编码起点：阵营格实际编码 = `TERRAIN_CODE_BASE_OFFSET + team_id`。
 ///
@@ -213,8 +215,8 @@ impl Terrain {
 
     /// 该地形是否阻挡视线。
     ///
-    /// 规则只规定「墙阻挡视线」；虚空按当前规则不阻挡（虚空是不可通行的地板缺口，
-    /// 不是实体障碍）。这个决定写在协议层，是为了让 `sim` 的视线判定和 UI 的
+    /// 规则只规定「墙阻挡视线」；虚空按当前规则不阻挡（虚空是「可进入但踏入即死」
+    /// 的深渊，不是实体障碍）。这个决定写在协议层，是为了让 `sim` 的视线判定和 UI 的
     /// 射程预览用同一份定义。
     pub const fn blocks_sight(self) -> bool {
         matches!(self, Terrain::Wall)

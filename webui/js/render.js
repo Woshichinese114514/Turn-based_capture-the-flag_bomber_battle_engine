@@ -217,8 +217,9 @@
     var cr = replay.init.center_radius;
     if (typeof cr !== 'number' || cr < 0) return; // init 未提供 center_radius 时不画
     var map = replay.init.map;
-    var cx = (map.width - 1) / 2;
-    var cy = (map.height - 1) / 2;
+    // [BUG-REVIEW-018][已修复] 位置 webui/js/render.js:220 / 问题：中心区按 (width-1)/2 画圆，而 mapgen/engine 中心为 width/2 下取整；偶数尺寸地图中心偏移 0.5 格（如 20×20） / 严重级别：P3
+    var cx = Math.floor(map.width / 2);
+    var cy = Math.floor(map.height / 2);
 
     // 中心区是「旗可能刷新的范围」（曼哈顿距离 ≤ R），用半透明菱形/外接圆示意。
     ctx.save();
@@ -455,14 +456,30 @@
       } else if (type === 'bomb_exploded') {
         // 爆炸十字：用事件自带的 x/y/radius 重画一次扩散范围（即使是越界/被墙挡的格子也可以
         // 直接按曼哈顿距离画，因为这是「已经发生过」的视觉效果）。
-        var bx = QFR.num(e.x, null), by = QFR.num(e.y, null), rad = QFR.num(e.radius, 0);
+        var bx = QFR.num(e.x, null), by = QFR.num(e.y, null);
         if (bx === null || by === null) continue;
+        var replayForMap = state.data.replay;
+        var mapForBlast = (replayForMap && replayForMap.init && replayForMap.init.map)
+          ? replayForMap.init.map : { width: 0, height: 0 };
+        var radRaw = Math.floor(QFR.num(e.radius, 0));
+        if (!isFinite(radRaw) || radRaw < 0) radRaw = 0;
+        // [BUG-ATTACK-007][已修复] 复现：frame 事件 bomb_exploded.radius=1e9 时此处循环构造约 40 亿格，render 卡死（node 0.5s 被 timeout 杀掉）；问题：事件半径未按地图/合理上限裁剪；严重级别：P2
+        // 半径先按地图最大边长裁剪，且每个方向遇地图边界即停止，异常半径不会造成无界循环。
+        var rad = Math.min(radRaw, Math.max(mapForBlast.width || 0, mapForBlast.height || 0));
         ctx.save();
         ctx.globalAlpha = 0.5;
-        var cells = [[bx, by]];
+        var cells = [];
+        if (bx >= 0 && by >= 0 && bx < mapForBlast.width && by < mapForBlast.height) {
+          cells.push([bx, by]);
+        }
         var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
         for (var d = 0; d < dirs.length; d++) {
-          for (var s = 1; s <= rad; s++) cells.push([bx + dirs[d][0] * s, by + dirs[d][1] * s]);
+          for (var s = 1; s <= rad; s++) {
+            var nx = bx + dirs[d][0] * s;
+            var ny = by + dirs[d][1] * s;
+            if (nx < 0 || ny < 0 || nx >= mapForBlast.width || ny >= mapForBlast.height) break;
+            cells.push([nx, ny]);
+          }
         }
         for (var ci = 0; ci < cells.length; ci++) {
           var rr = gridRect(cells[ci][0], cells[ci][1], cell);

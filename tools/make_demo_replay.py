@@ -315,7 +315,7 @@ class Demo:
                 bid = self.next_bomb_id
                 self.next_bomb_id += 1
                 self.bombs[bid] = {"id": bid, "x": unit["x"], "y": unit["y"], "team": unit["team"],
-                                   "timer": 2, "radius": 2}
+                                   "owner": unit["id"], "timer": 2, "radius": 2}
                 events.append({"type": "bomb_placed", "unit": unit["id"], "bomb": bid,
                                "x": unit["x"], "y": unit["y"], "timer": 2})
 
@@ -352,11 +352,13 @@ class Demo:
             events.append({"type": "bomb_exploded", "bomb": bid, "x": bomb["x"], "y": bomb["y"],
                            "radius": bomb["radius"], "hit_units": sorted(hit)})
             del self.bombs[bid]
+            # [BUG-REVIEW-015][已修复] 位置 tools/make_demo_replay.py:359 / 问题：炸弹击杀把 by 传成炸弹 ID（bid）而非放置者 unit id，与引擎/协议「by=来源单位」不一致，且 kill() 拿 by 当单位 ID 记击杀会错记队伍；samples 中已出现 unit_died.by=炸弹号 / 严重级别：P2
+            owner_id = bomb["owner"]
             for uid in sorted(hit):
                 unit = self.units[uid]
                 unit["hp"] = max(0, unit["hp"] - 2)
                 if unit["hp"] == 0:
-                    self.kill(unit, by=bid, events=events)
+                    self.kill(unit, by=owner_id, events=events)
 
         # 6) 复活倒计时
         for unit in sorted(self.units.values(), key=lambda u: u["id"]):

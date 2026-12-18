@@ -194,9 +194,14 @@
 
   function onKeyDown(ev) {
     // 焦点在输入框/下拉框里时不抢按键：否则在 tick 输入框里按 ← 会变成步进。
-    var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
-    if (tag === 'input' && ev.target.type === 'text') return;
-    if (tag === 'select' || tag === 'textarea') return;
+    // [BUG-REVIEW-010][已修复] 位置 webui/js/controls.js:198 / 问题：只跳过 input[type=text]，tickInput(type=number)、range、radio 聚焦时方向键仍被 step 且 preventDefault，违反 webui-spec §3/§4「输入框/下拉框内不抢按键」 / 严重级别：P2
+    // [BUG-ATTACK-021][已修复] 复现：焦点在 #tickInput（type=number）时按 ←/→/空格，按键被 step/togglePlaying 拦截而非编辑数字；问题：键盘豁免只判断 input[type=text]；严重级别：P3
+    var target = ev.target || {};
+    var tag = target.tagName ? String(target.tagName).toLowerCase() : '';
+    // 所有表单输入控件（text/number/range/radio/checkbox…、select、textarea）与
+    // contenteditable 元素聚焦时都不抢全局快捷键，保留其原生键盘行为。
+    if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+    if (target.isContentEditable === true) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return; // 不覆盖浏览器快捷键（Ctrl+R 等）
 
     switch (ev.key) {

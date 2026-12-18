@@ -93,10 +93,39 @@ pub fn compute_strength(
 /// 因为 `log10` 以 10 为底、系数是 500，所以 **rating 每 +500 ⇔ odds ×10 ⇔ 强 10 倍**；
 /// +1000 分 ⇔ 强 100 倍。`strength` 先被 clamp 到 `[min, max]`，
 /// 保证 `odds` 恒为正、有限，`log10` 不会出现 `-inf`/`+inf`。
+// [BUG-ATTACK-009][已修复] 复现：--matches 8 --ai 0=vanguard --ai 1=random --baseline-rating 1.7976931348623157e308 --points-per-decade 1.7976931348623157e308 时 vanguard 评分溢出，CLI 打印 inf、summary.json 写 null；问题：只校验输入有限，未防计算结果溢出；严重级别：P2
+///
+/// 保证返回值**始终有限**：合法配置下与公式逐字一致；若调用方绕过
+/// [`ScoringConfig::validate`] 传入会溢出的参数，这里把 ±inf 钳到 `f64::MAX` 的
+/// 对应符号（序列化仍为有限 JSON 数值，不会是 `null`）。CLI 在运行前已用
+/// `ScoringConfig::validate` 拒绝这类参数并给出非零退出码。
 pub fn compute_rating(strength: f64, config: &ScoringConfig) -> f64 {
     let s = clamp_strength(strength, config);
+    if !s.is_finite() || s <= 0.0 || s >= 1.0 {
+        // 配置非法（min/max 越界等）时的防御性兜底：不输出 NaN/inf。
+        return 1000.0;
+    }
     let odds = s / (1.0 - s);
-    config.baseline_rating + config.points_per_decade * odds.log10()
+    let base = if config.baseline_rating.is_finite() {
+        config.baseline_rating
+    } else {
+        1000.0
+    };
+    let ppd = if config.points_per_decade.is_finite() {
+        config.points_per_decade
+    } else {
+        500.0
+    };
+    let rating = base + ppd * odds.log10();
+    if rating.is_finite() {
+        rating
+    } else if rating > 0.0 {
+        f64::MAX
+    } else if rating < 0.0 {
+        -f64::MAX
+    } else {
+        base
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +246,32 @@ mod tests {
             ..ScoringConfig::default()
         };
         assert!((compute_strength(1.0, 1.0, 1.0, &zero_weights) - 0.5).abs() < 1e-12);
+    }
+
+    /// U25：极端但有限的评分参数不得产出 inf/NaN（summary.json 里不能是 null）。
+    #[test]
+    fn extreme_finite_config_never_produces_non_finite_rating() {
+        let extreme = ScoringConfig {
+            baseline_rating: f64::MAX,
+            points_per_decade: f64::MAX,
+            ..ScoringConfig::default()
+        };
+        assert!(extreme.validate().is_err(), "溢出风险配置应被 validate 拒绝");
+        let high = compute_rating(0.98, &extreme);
+        let low = compute_rating(0.02, &extreme);
+        assert!(high.is_finite(), "强队 rating 必须有限，得到 {high}");
+        assert!(low.is_finite(), "弱队 rating 必须有限，得到 {low}");
+        assert!(ScoringConfig::default().validate().is_ok());
+
+        // baseline 反向极端同样钳制为有限值。
+        let negative = ScoringConfig {
+            baseline_rating: f64::MIN,
+            points_per_decade: f64::MAX,
+            ..ScoringConfig::default()
+        };
+        assert!(negative.validate().is_err());
+        assert!(compute_rating(0.98, &negative).is_finite());
+        assert!(compute_rating(0.02, &negative).is_finite());
     }
 
     /// 分数体系与换算无关：同样的 strength 在 2 队/3 队配置下映射相同，

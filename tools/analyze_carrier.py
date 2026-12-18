@@ -20,6 +20,16 @@ import sys
 from collections import defaultdict
 
 
+def ai_key(team_names: dict, team) -> str:
+    """把队伍编号映射到稳定字符串键；未知/缺失归属使用明确兜底，绝不让 None 参与排序/格式化。"""
+    if team is None:
+        return "unknown"
+    name = team_names.get(team)
+    if isinstance(name, str) and name:
+        return name
+    return f"team{team}"
+
+
 def analyze_run(run_dir: str, stats):
     replays = sorted(glob.glob(os.path.join(run_dir, "replays", "*.jsonl")))
     for path in replays:
@@ -35,31 +45,39 @@ def analyze_run(run_dir: str, stats):
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                # [BUG-REVIEW-014][已修复] 位置 tools/analyze_carrier.py:38 / 问题：只捕获 JSONDecodeError，合法但非对象的 JSON 行（如 [1,2,3]）会让 row.get 抛 AttributeError 使分析器崩溃 / 严重级别：P2
+                # [BUG-ATTACK-017][已修复] 复现：replays 含一行 null 时 row.get 抛 AttributeError；或 flag_picked 的 unit 未登记队伍时 stats[None] 在排序/格式化处 TypeError；问题：非对象行与缺失归属未兜底；严重级别：P2
+                if not isinstance(row, dict):
+                    continue
                 kind = row.get("type")
                 if kind == "init":
                     for team in row.get("teams") or []:
-                        team_names[team.get("team_id")] = team.get("ai_name")
+                        if isinstance(team, dict):
+                            team_names[team.get("team_id")] = team.get("ai_name")
                 elif kind == "frame":
                     for unit in row.get("units") or []:
-                        team_of[unit.get("id")] = unit.get("team")
+                        if isinstance(unit, dict):
+                            team_of[unit.get("id")] = unit.get("team")
                     for event in row.get("events") or []:
+                        if not isinstance(event, dict):
+                            continue
                         etype = event.get("type")
                         if etype == "flag_picked":
                             uid = event.get("unit")
                             carrying[uid] = team_of.get(uid)
-                            stats[team_names.get(team_of.get(uid))]["picks"] += 1
+                            stats[ai_key(team_names, team_of.get(uid))]["picks"] += 1
                         elif etype == "unit_died":
                             uid = event.get("unit")
                             if uid in carrying:
-                                stats[team_names.get(carrying.pop(uid))]["drops"] += 1
+                                stats[ai_key(team_names, carrying.pop(uid))]["drops"] += 1
                             killer = event.get("by")
                             if killer is not None and killer in team_of:
-                                stats[team_names.get(team_of[killer])]["kills"] += 1
+                                stats[ai_key(team_names, team_of[killer])]["kills"] += 1
                         elif etype == "score":
                             uid = event.get("unit")
                             if uid in carrying:
                                 carrying.pop(uid, None)
-                            stats[team_names.get(team_of.get(uid))]["scores"] += 1
+                            stats[ai_key(team_names, team_of.get(uid))]["scores"] += 1
     return len(replays)
 
 

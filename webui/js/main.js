@@ -156,6 +156,8 @@
         // 新回放：重建过滤器选项（队伍数变了）与警告横幅。
         rebuildFilterOptions();
         renderWarnings();
+        // 新回放装载后按 loadError 重新同步错误横幅（成功加载时隐藏旧错误横幅）。
+        renderErrorBanner();
         break;
       case 'tick':
         // ★ 关键：只有 tick 变化才更新事件日志（规范 §5）；渲染用 rAF 合并。
@@ -277,13 +279,19 @@
     // 坏行提示：规范要求「已跳过 N 行」必须可见。
     for (var i = 0; i < result.errors.length; i++) showNotice(result.errors[i].text, 'error');
 
+    // [BUG-REVIEW-009][已修复] 位置 webui/js/main.js:280 / 问题：成功加载时 loadReplay 只清 loadError 不发 error，旧错误横幅/__QFR_ERROR__ 不清（重载后仍显示旧错误）；fatal 分支只 setLoadError 不设置 __QFR_ERROR__，违反 webui-spec §7 / 严重级别：P2
     state.loadReplay(result, sourceName);
 
     // 致命情况（完全没有可用数据）：显示错误横幅，但控件保持可用，地图用兜底渲染。
     if (result.fatal) {
-      state.setLoadError('文件里没有任何可用的回放数据（init 与 frame 都不可解析）。');
-    } else if (result.errors.length === 0) {
-      clearNotice();
+      var fatalMessage = '文件里没有任何可用的回放数据（init 与 frame 都不可解析）。';
+      state.setLoadError(fatalMessage);
+      QFR.signalError(fatalMessage);
+      if (global.__QFR_STATUS__) global.__QFR_STATUS__.error = fatalMessage;
+    } else {
+      // 成功加载：清掉上一次失败留下的错误钩子（错误横幅由 loaded 的 renderErrorBanner 隐藏）。
+      QFR.clearError();
+      if (result.errors.length === 0) clearNotice();
     }
 
     // 首帧渲染完成后打就绪标志（无头验收用）。
@@ -353,7 +361,7 @@
       badLines: replay ? replay.stats.badLines : 0,
       map: replay ? { width: replay.init.map.width, height: replay.init.map.height } : null,
       rendered: QFR.render.stats.drawnUnits,
-      error: null
+      error: state.data.loadError || null
     };
     QFR.signalReady(status);
   }

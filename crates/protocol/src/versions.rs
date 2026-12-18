@@ -32,6 +32,7 @@
 ///   复活 10 tick、旗刷新间隔 5、中心半径 4。
 pub const ENGINE_VERSION: u32 = 1;
 
+// [BUG-REVIEW-023] 位置 docs/internal-api.md:99、webui/README.md:56/73/128、docs/rules.md:59 / 问题：文档多处过时或自相矛盾（RULES_VERSION 写 1、契约版本写均 1、malformed 样例被描述为缺 init/截断但实际有合法 init、rules §2 称攻击后可继续移动与 §9 顺序矛盾；docs 只读未改） / 严重级别：P3
 /// 规则版本：游戏规则（数值与判定）版本。变更历史：
 /// * `1`：初版规则（见 `docs/rules.md` 的数值表）。
 /// * `2`：虚空改为「可进入但致死」（掉入虚空）。与 `1` 的关键差别：

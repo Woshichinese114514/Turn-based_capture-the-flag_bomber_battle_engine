@@ -679,17 +679,18 @@ fn threat_cells(obs: &Observation) -> HashSet<Coord> {
     cells
 }
 
-/// 炸弹危险格：引信 ≤ 2 的炸弹在本 tick 或下一 tick 爆炸，十字半径 2、遇墙停止。
+// [BUG-REVIEW-019][已修复] 位置 crates/ai/src/raider.rs:685 / 问题：bomb_cells 把爆炸半径写死 2 且忽略 BombView.radius（vanguard.rs:798 同样），规则数值变更时 AI 危险格预测会失真 / 严重级别：P3
+/// 炸弹危险格：使用 `BombView.radius` 计算十字范围、遇墙停止。
 ///
+/// 不写死引信阈值：默认规则下回放中的炸弹 timer 只会是 1/2，未来调大 fuse 时保守地
+/// 把当前可见炸弹都当作危险格（AI 看不到 fuse 配置，安全优先）。
 /// 阵营格是爆炸免疫的（docs/rules.md §4），所以不作为危险格——这正好让"躲回阵营"变得合理。
 fn bomb_cells(obs: &Observation) -> HashSet<Coord> {
     let mut cells = HashSet::new();
     for bomb in &obs.bombs {
-        if bomb.timer > 2 {
-            continue;
-        }
+        let radius = i32::from(bomb.radius);
         for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-            for step in 0..=2i32 {
+            for step in 0..=radius {
                 let cell = Coord::new(bomb.pos.x + dx * step, bomb.pos.y + dy * step);
                 if !obs.map.in_bounds(cell.x, cell.y) {
                     continue;
@@ -807,6 +808,35 @@ mod tests {
         assert!(registry.contains(AI_RAIDER), "raider 必须在注册表里");
         let ai = registry.create(AI_RAIDER, 1).expect("raider 必须可创建");
         assert_eq!(ai.name(), AI_RAIDER);
+    }
+
+    #[test]
+    fn bomb_cells_uses_bomb_view_radius_and_does_not_hardcode_fuse() {
+        use crate::common::test_support::{observation, test_map};
+        use protocol::BombView;
+
+        let map = test_map(15, 15, &[0u8; 225], Vec::new());
+        let mut obs = observation(map, Vec::new(), Vec::new());
+        obs.bombs = vec![BombView {
+            id: 1,
+            pos: Coord::new(7, 7),
+            team: 1,
+            timer: 2,
+            radius: 3,
+        }];
+        let cells = bomb_cells(&obs);
+        assert!(cells.contains(&Coord::new(10, 7)), "半径 3 必须覆盖距离 3 的格");
+        assert!(cells.contains(&Coord::new(7, 4)));
+
+        // 默认半径 2 时不覆盖距离 3，行为与旧实现等价。
+        obs.bombs[0].radius = 2;
+        let cells = bomb_cells(&obs);
+        assert!(!cells.contains(&Coord::new(10, 7)));
+        assert!(cells.contains(&Coord::new(9, 7)));
+
+        // 引信阈值不写死：timer > 2 的炸弹仍被纳入（保守预测）。
+        obs.bombs[0].timer = 5;
+        assert!(bomb_cells(&obs).contains(&Coord::new(9, 7)));
     }
 
     #[test]

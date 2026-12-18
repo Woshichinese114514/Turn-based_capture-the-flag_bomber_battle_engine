@@ -55,7 +55,7 @@ fn base_corner(width: u16, height: u16, team: u8) -> Coord {
 fn flat_state(teams: u8) -> (GameState, MapData, RulesConfig) {
     let rules = RulesConfig::default();
     let map = flat_map(20, 20, teams);
-    let mut state = GameState::new(teams, &rules, &map);
+    let mut state = GameState::new(teams, &rules, &map).expect("测试规则必须合法");
     state.begin_tick(&rules);
     (state, map, rules)
 }
@@ -369,15 +369,25 @@ fn dead_unit_respawns_on_tenth_tick_in_own_base() {
     state.kill_unit(1, None, &map, &rules, &mut rng);
     assert_eq!(state.unit(1).expect("1 号存在").respawn_timer, 10);
 
+    // 死亡当 tick（tick 1）的第 5 阶段：刚进入的倒计时不得递减。
+    crate::engine::resolve_respawns(&mut state, &map, &rules);
+    assert!(!is_alive(&state, 1), "死亡当 tick 不应立即复活");
+    assert_eq!(
+        state.unit(1).expect("1 号存在").respawn_timer,
+        10,
+        "死亡当 tick 不得递减 respawn_timer"
+    );
+
     let mut revived_on = None;
-    for tick in 1..=10 {
+    for tick in 2..=11 {
+        state.begin_tick(&rules);
         crate::engine::resolve_respawns(&mut state, &map, &rules);
         if is_alive(&state, 1) {
             revived_on = Some(tick);
             break;
         }
     }
-    assert_eq!(revived_on, Some(10), "死亡后第 10 个 tick 复活");
+    assert_eq!(revived_on, Some(11), "死亡 tick 1 后间隔 10 tick 在 tick 11 复活");
 
     let unit = state.unit(1).expect("1 号存在");
     assert_eq!(unit.hp, rules.unit_max_hp, "复活必须满血");
@@ -412,7 +422,7 @@ fn initial_and_respawn_positions_are_inside_own_base_on_generated_maps() {
             ..mapgen::MapSpec::default()
         };
         let map = mapgen::generate(&spec).expect("默认规格（25×25）地图必须能生成");
-        let mut state = GameState::new(teams, &rules, &map);
+        let mut state = GameState::new(teams, &rules, &map).expect("测试规则必须合法");
 
         // ① 建局的初始站位。
         assert_eq!(
@@ -446,6 +456,7 @@ fn initial_and_respawn_positions_are_inside_own_base_on_generated_maps() {
                 if is_alive(&state, id) {
                     break;
                 }
+                state.begin_tick(&rules);
                 crate::engine::resolve_respawns(&mut state, &map, &rules);
             }
             let unit = state.unit(id).expect("单位存在");
@@ -469,7 +480,7 @@ fn respawn_is_delayed_while_own_base_is_full() {
         ..RulesConfig::default()
     };
     let map = flat_map(20, 20, 2);
-    let mut state = GameState::new(2, &rules, &map);
+    let mut state = GameState::new(2, &rules, &map).expect("测试规则必须合法");
     state.begin_tick(&rules);
     let mut rng = Rng::new(5);
 
@@ -860,15 +871,43 @@ fn init_and_end_report_ai_names_from_config() {
     let result = sim.run_to_end();
     assert_eq!(result.ai_names, vec!["alpha".to_string(), "beta".to_string()]);
 
-    // 配置留空时退回实例自报名，避免空名字。
+    // 配置留空时退回实例自报名，避免空名字；end / outcome 必须与 init 一致。
     let mut blank = config;
     blank.ai_names = vec![String::new(), String::new()];
     let ais: Vec<Box<dyn TeamAi>> = vec![
         Box::new(ScriptedAi { name: "instance-a" }),
         Box::new(ScriptedAi { name: "instance-b" }),
     ];
-    let sim = Sim::new(blank, ais).expect("测试配置必须合法");
+    let mut sim = Sim::new(blank, ais).expect("测试配置必须合法");
     assert_eq!(sim.init_line().teams[0].ai_name, "instance-a");
+    assert_eq!(sim.init_line().teams[1].ai_name, "instance-b");
+    let result = sim.run_to_end();
+    assert_eq!(
+        result.ai_names,
+        vec!["instance-a".to_string(), "instance-b".to_string()],
+        "end 的 ai_names 必须与 init 同源（空配置走实例自报）"
+    );
+
+    // 配置为空 Vec（短于队伍数）时同样两端一致。
+    let mut empty_names = MatchConfig::new(2, 32);
+    empty_names.width = 15;
+    empty_names.height = 15;
+    empty_names.max_ticks = 5;
+    empty_names.ai_names = Vec::new();
+    let ais: Vec<Box<dyn TeamAi>> = vec![
+        Box::new(ScriptedAi { name: "instance-c" }),
+        Box::new(ScriptedAi { name: "instance-d" }),
+    ];
+    let mut sim = Sim::new(empty_names, ais).expect("测试配置必须合法");
+    let init_names: Vec<String> = sim
+        .init_line()
+        .teams
+        .iter()
+        .map(|team| team.ai_name.clone())
+        .collect();
+    assert_eq!(init_names, vec!["instance-c".to_string(), "instance-d".to_string()]);
+    let result = sim.run_to_end();
+    assert_eq!(result.ai_names, init_names);
 }
 
 /// `play` 与手写 `Sim` + `run_to_end` 的结果一致；`collect_replay` 只影响是否返回回放。
@@ -1131,37 +1170,59 @@ fn winner_rules_cover_ties_and_kill_tiebreak() {
     let then_kills = WinCondition::HighestScoreThenKills;
 
     // 唯一最高分 → 胜者。
-    assert_eq!(crate::engine::decide_winner(&[1, 0], &[0, 0], 2, highest), Some(0));
+    assert_eq!(crate::engine::decide_winner(&[1, 0], &[0, 0], 2, highest, None), Some(0));
     // 并列最高 → 平局（默认规则不比击杀）。
-    assert_eq!(crate::engine::decide_winner(&[1, 1], &[9, 0], 2, highest), None);
+    assert_eq!(crate::engine::decide_winner(&[1, 1], &[9, 0], 2, highest, None), None);
     // 全场 0 分 → 平局。
-    assert_eq!(crate::engine::decide_winner(&[0, 0], &[0, 0], 2, highest), None);
+    assert_eq!(crate::engine::decide_winner(&[0, 0], &[0, 0], 2, highest, None), None);
     // 三队：唯一最高。(1 队 2 分)
-    assert_eq!(crate::engine::decide_winner(&[0, 2, 1], &[0, 0, 0], 3, highest), Some(1));
+    assert_eq!(crate::engine::decide_winner(&[0, 2, 1], &[0, 0, 0], 3, highest, None), Some(1));
     // 三队：0 队与 2 队并列最高 → 平局。
-    assert_eq!(crate::engine::decide_winner(&[2, 0, 2], &[0, 0, 0], 3, highest), None);
+    assert_eq!(crate::engine::decide_winner(&[2, 0, 2], &[0, 0, 0], 3, highest, None), None);
 
     // HighestScoreThenKills：只在并列集团内部比击杀。
     assert_eq!(
-        crate::engine::decide_winner(&[1, 1], &[2, 3], 2, then_kills),
+        crate::engine::decide_winner(&[1, 1], &[2, 3], 2, then_kills, None),
         Some(1),
         "分数并列、击杀更多者胜"
     );
     assert_eq!(
-        crate::engine::decide_winner(&[1, 1], &[2, 2], 2, then_kills),
+        crate::engine::decide_winner(&[1, 1], &[2, 2], 2, then_kills, None),
         None,
         "分数与击杀都并列 → 平局"
     );
     assert_eq!(
-        crate::engine::decide_winner(&[3, 0, 0], &[0, 5, 6], 3, then_kills),
+        crate::engine::decide_winner(&[3, 0, 0], &[0, 5, 6], 3, then_kills, None),
         Some(0),
         "分数领先者不必比击杀"
     );
     // 分数领先集团外的击杀数再高也不影响判定。
     assert_eq!(
-        crate::engine::decide_winner(&[2, 2, 0], &[0, 0, 99], 3, then_kills),
+        crate::engine::decide_winner(&[2, 2, 0], &[0, 0, 99], 3, then_kills, None),
         None,
         "2 队虽然击杀最多，但它不在并列集团内"
+    );
+
+    // all_dead_loses：全灭队被排除（即使分数最高也不能赢）；没有存活队伍 → 平局。
+    assert_eq!(
+        crate::engine::decide_winner(&[99, 0], &[0, 0], 2, highest, Some(&[false, true])),
+        Some(1),
+        "全灭队不能靠高分获胜"
+    );
+    assert_eq!(
+        crate::engine::decide_winner(&[99, 1, 1], &[0, 0, 0], 3, highest, Some(&[false, true, true])),
+        None,
+        "排除全灭队后剩余并列最高 → 平局"
+    );
+    assert_eq!(
+        crate::engine::decide_winner(&[99, 1, 0], &[0, 5, 0], 3, then_kills, Some(&[false, true, true])),
+        Some(1),
+        "排除全灭队后剩余最高分唯一 → 胜者"
+    );
+    assert_eq!(
+        crate::engine::decide_winner(&[5, 4], &[2, 3], 2, then_kills, Some(&[false, false])),
+        None,
+        "所有队伍全灭 → 没有胜者（平局）"
     );
 }
 
@@ -1378,4 +1439,221 @@ fn dropped_flag_never_lands_on_void() {
         "3×3 全是虚空时必须扩大搜索范围，实际落在 {:?}",
         dropped.pos
     );
+}
+
+// ---------------------------------------------------------------- T4 修复回归（U01/U03/U06/U08）
+
+/// U01：所有 `by = Some(unit)` 的 HP 致死都记给致死者所属队伍（含自炸/友伤）；
+/// `by = None`（虚空/环境）不计任何队伍击杀。
+#[test]
+fn kill_credit_counts_self_and_friendly_fire_but_not_void() {
+    let (mut state, map, rules) = flat_state(2);
+    let mut rng = Rng::new(21);
+
+    // 敌方击杀：team0 的 1 号击杀 team1 的 4 号。
+    state.kill_unit(4, Some(1), &map, &rules, &mut rng);
+    assert_eq!(state.kills, vec![1, 0], "击杀敌方计给致死者队伍");
+
+    // 自炸/自伤：team0 的 1 号被 by=1（自己）杀死，仍记给 team0。
+    state.kill_unit(1, Some(1), &map, &rules, &mut rng);
+    assert_eq!(state.kills, vec![2, 0], "自炸也计给放置者队伍");
+
+    // 友伤：team0 的 2 号被同队 3 号杀死，仍记给 team0。
+    state.kill_unit(2, Some(3), &map, &rules, &mut rng);
+    assert_eq!(state.kills, vec![3, 0], "友伤同样计给致死者队伍");
+
+    // 虚空/环境致死：by = None，任何队伍击杀数都不变。
+    state.kill_unit(3, None, &map, &rules, &mut rng);
+    assert_eq!(state.kills, vec![3, 0], "by=None 不计击杀");
+    assert_eq!(state.deaths, vec![3, 1], "四名死亡都计入 deaths");
+}
+
+/// U01（真实炸弹路径）：自炸与友伤死亡在 `unit_died.by` 中记录放置者单位 ID，
+/// 并把击杀记给放置者队伍。
+#[test]
+fn bomb_self_and_friendly_fire_deaths_credit_owner_team() {
+    let (mut state, map, rules) = flat_state(2);
+    let mut rng = Rng::new(22);
+    place(&mut state, 1, Coord::new(10, 10)); // team0 放置者
+    place(&mut state, 2, Coord::new(11, 10)); // team0 队友（友伤）
+    place(&mut state, 4, Coord::new(12, 10)); // team1 敌人
+    for id in [1, 2, 4] {
+        state.unit_mut(id).expect("单位存在").hp = 1;
+    }
+    crate::bomb::resolve_placements(&mut state, &map, &rules, &[cmd(1, Action::PlaceBomb)]);
+    state.begin_tick(&rules);
+    crate::bomb::tick_and_explode(&mut state, &map, &rules, &mut rng);
+    state.begin_tick(&rules);
+    crate::bomb::tick_and_explode(&mut state, &map, &rules, &mut rng);
+
+    assert_eq!(state.kills, vec![3, 0], "自炸+友伤+击杀敌人都记给 team0");
+    assert_eq!(state.deaths, vec![2, 1]);
+    let died_by: Vec<(EntityId, Option<EntityId>)> = state
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::UnitDied { unit, by, .. } => Some((*unit, *by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(died_by.len(), 3);
+    assert!(died_by.iter().all(|(_, by)| *by == Some(1)), "by 应为放置者单位 1：{died_by:?}");
+}
+
+/// 只提交敌方单位指令的越权 AI（U03 测试用）。
+struct HijackEnemyAi;
+
+impl TeamAi for HijackEnemyAi {
+    fn name(&self) -> &str {
+        "hijack-enemy"
+    }
+
+    fn decide(&mut self, obs: &Observation) -> TeamActions {
+        let mut actions = TeamActions::new();
+        for enemy in obs.enemies() {
+            for dir in Direction::ALL {
+                let next = enemy.pos.step(dir);
+                if !obs.map.can_enter(next.x, next.y) {
+                    continue;
+                }
+                if obs.units.iter().any(|unit| unit.alive && unit.pos == next) {
+                    continue;
+                }
+                if let Some(owner) = obs.map.in_any_base(next.x, next.y) {
+                    if owner != enemy.team {
+                        continue;
+                    }
+                }
+                actions.move_unit(enemy.id, dir);
+                return actions;
+            }
+        }
+        actions
+    }
+}
+
+/// 永远返回空动作的 AI（U03 测试用）。
+struct PassiveAi;
+
+impl TeamAi for PassiveAi {
+    fn name(&self) -> &str {
+        "passive"
+    }
+    fn decide(&mut self, _obs: &Observation) -> TeamActions {
+        TeamActions::new()
+    }
+}
+
+/// U03：AI 不能代控敌方单位；跨队指令被拒绝并记 `illegal_action`。
+#[test]
+fn team_ai_cannot_command_enemy_units() {
+    let mut config = MatchConfig::new(2, 77);
+    config.width = 15;
+    config.height = 15;
+    config.max_ticks = 1;
+    let ais: Vec<Box<dyn TeamAi>> = vec![Box::new(HijackEnemyAi), Box::new(PassiveAi)];
+    let mut sim = Sim::new(config, ais).expect("测试配置必须合法");
+    let frame = sim.step().expect("应产出 tick 1 帧");
+
+    let moved: Vec<EntityId> = frame
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::UnitMoved { unit, .. } => Some(*unit),
+            _ => None,
+        })
+        .collect();
+    assert!(moved.is_empty(), "越权提交的敌方单位不得被移动：{moved:?}");
+    let rejected: Vec<(EntityId, String)> = frame
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            GameEvent::IllegalAction { unit, reason, .. } => Some((*unit, reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rejected
+            .iter()
+            .any(|(_, reason)| reason.contains("不能指挥其他队伍")),
+        "应记录跨队指令被拒绝的 illegal_action：{rejected:?}"
+    );
+}
+
+/// U06：旗被拾取并随单位移动后，旧格重新成为合法刷旗候选；内部 Flag.pos 与
+/// 携带者坐标同步（视图与内部一致）。
+#[test]
+fn carried_flag_old_cell_is_available_for_new_flags() {
+    let (mut state, mut map, rules) = flat_state(2);
+    let center = map.center; // (10,10)
+    place(&mut state, 1, center);
+    let flag_id = state.alloc_flag_id();
+    state.flags.push(Flag {
+        id: flag_id,
+        pos: center,
+        carrier: None,
+    });
+    crate::flag::resolve_pickups(&mut state, &[cmd(1, Action::PickFlag)]);
+    assert_eq!(state.unit(1).expect("单位存在").carrying_flag, Some(flag_id));
+    assert_eq!(state.flags[0].carrier, Some(1));
+    assert_eq!(state.flags[0].pos, center, "拾取后内部坐标应同步到携带者所在格");
+
+    let moved = Coord::new(center.x + 1, center.y);
+    crate::conflict::resolve_moves(&mut state, &map, &[cmd(1, Action::Move(Direction::Right))]);
+    assert_eq!(state.unit(1).expect("单位存在").pos, moved);
+    assert_eq!(state.flags[0].pos, moved, "移动后内部 Flag.pos 应跟随携带者");
+
+    // 把中心区除旧格 (center) 之外全部堵成墙：旧格若仍被误判为有旗占用，就刷不出新旗。
+    for y in 0..map.height as i32 {
+        for x in 0..map.width as i32 {
+            if map.in_center_region(x, y) && (x, y) != (center.x, center.y) {
+                let idx = map.index(x, y).expect("中心区格在地图内");
+                map.terrain[idx] = Terrain::Wall;
+            }
+        }
+    }
+    state.tick = 5; // 命中 flag_spawn_interval = 5 的刷旗检查点
+    let mut rng = Rng::new(3);
+    crate::flag::maybe_spawn_flag(&mut state, &map, &rules, 2, &mut rng);
+    assert_eq!(state.flags.len(), 2, "旧格应可作为刷旗候选并成功刷出一面新旗");
+    let ground = state
+        .flags
+        .iter()
+        .find(|flag| flag.carrier.is_none())
+        .expect("应有一面地面上的新旗");
+    assert_eq!(ground.pos, center, "新旗应刷在携带者离开后的旧格");
+}
+
+/// U08：每队单位数超过 3×3 阵营容量（9）时在 sim 层明确报错；恰好 9 合法。
+#[test]
+fn units_per_team_over_base_capacity_is_rejected() {
+    let map = flat_map(20, 20, 2);
+    let over = RulesConfig {
+        units_per_team: 10,
+        ..RulesConfig::default()
+    };
+    assert!(
+        matches!(
+            GameState::new(2, &over, &map),
+            Err(crate::SimError::BadUnitsPerTeam { got: 10, max: 9 })
+        ),
+        "10 个单位超出阵营容量必须报错而不是截断"
+    );
+    let full = RulesConfig {
+        units_per_team: 9,
+        ..RulesConfig::default()
+    };
+    let state = GameState::new(2, &full, &map).expect("9 个单位恰好填满 3×3");
+    assert_eq!(state.units().len(), 18);
+
+    // Sim::new 同样拒绝，而不是只在 CLI 拦截。
+    let mut config = MatchConfig::new(2, 1);
+    config.width = 15;
+    config.height = 15;
+    config.rules.units_per_team = 10;
+    let ais: Vec<Box<dyn TeamAi>> = vec![Box::new(PassiveAi), Box::new(PassiveAi)];
+    assert!(matches!(
+        Sim::new(config, ais),
+        Err(crate::SimError::BadUnitsPerTeam { got: 10, max: 9 })
+    ));
 }

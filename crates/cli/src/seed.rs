@@ -204,10 +204,15 @@ impl SeedPlan {
             }
         }
 
+        // [BUG-ATTACK-020][已修复] 复现：per-match 同时给 --seed 123 时警告已忽略，但 manifest.fixed_seed 与 seed_plan.fixed_seed 仍写 123（fixed 模式给 --base-seed 同样被记录）；问题：manifest 记录未生效参数，易误导复现；严重级别：P3
+        // 只记录该模式真正生效的种子字段：未使用的 --seed / --base-seed 置 None（manifest 省略字段），
+        // 忽略提示仍保留在 warnings 中。
+        let stored_base_seed = if mode.uses_base_seed() { base_seed } else { None };
+        let stored_fixed_seed = if mode.uses_fixed_seed() { fixed_seed } else { None };
         Ok(Self {
             mode,
-            base_seed,
-            fixed_seed,
+            base_seed: stored_base_seed,
+            fixed_seed: stored_fixed_seed,
             map_seeds,
             ai_seeds,
         })
@@ -353,6 +358,8 @@ mod tests {
         assert_eq!(sorted.len(), 8, "per-match 每局都应是新地图种子");
         // AI 种子 = 地图种子 ^ (team<<32) ^ 0x9E3779B9
         assert_eq!(a.ai_seed(3, 1), ai_seed_from_salt(a.map_seed(3), 1));
+        // U29：未使用的 fixed_seed 不得写入种子计划 / manifest。
+        assert_eq!(a.fixed_seed, None, "per-match 不记录未生效的 fixed_seed");
     }
 
     #[test]
@@ -378,6 +385,7 @@ mod tests {
             SeedPlan::generate(SeedMode::FixedRandom, 6, 2, Some(20240501), None, 12345).unwrap();
         assert_eq!(plan.map_seeds, again.map_seeds);
         assert_eq!(plan.ai_seeds, again.ai_seeds);
+        assert_eq!(plan.fixed_seed, None, "fixed-random 不记录未生效的 fixed_seed");
 
         // 逐字复算 §10 的公式，防止实现漂移。
         let map_seed = plan.map_seeds[0];
@@ -395,6 +403,8 @@ mod tests {
         assert_eq!(plan.map_seeds.len(), 3);
         assert_eq!(plan.ai_seeds.len(), 3);
         assert!(plan.ai_seeds.iter().all(|row| row.len() == 3));
+        assert_eq!(plan.base_seed, None, "fixed 模式不记录未生效的 base_seed");
+        assert_eq!(plan.fixed_seed, Some(12345));
         // 用另一个（本该无用的）base_seed 重跑，结果必须一样：fixed 不看 base-seed。
         let again = SeedPlan::generate(SeedMode::Fixed, 3, 3, None, Some(12345), 0).unwrap();
         assert_eq!(plan.map_seeds, again.map_seeds);

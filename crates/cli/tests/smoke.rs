@@ -151,3 +151,114 @@ fn output_dir_is_created() {
         assert!(Path::new(&nested).join(name).is_file(), "缺少 {name}");
     }
 }
+
+/// U08：--units-per-team > 9 必须明确报错（不能静默截断）；9 个合法并实际生成。
+#[test]
+fn units_per_team_over_base_capacity_is_rejected() {
+    let dir = tempdir();
+    let err = common::try_run_with(
+        dir.path(),
+        &[
+            "--matches", "1",
+            "--max-ticks", "1",
+            "--units-per-team", "10",
+            "--seed-mode", "fixed",
+            "--seed", "1",
+            "--replay-sample", "none",
+        ],
+    )
+    .expect_err("units-per-team=10 必须失败");
+    assert!(matches!(err, cli::CliError::BadUnitsPerTeam(10)), "{err}");
+
+    let dir9 = tempdir();
+    let out9 = run_with(
+        dir9.path(),
+        &[
+            "--matches", "1",
+            "--max-ticks", "1",
+            "--units-per-team", "9",
+            "--seed-mode", "fixed",
+            "--seed", "1",
+            "--replay-sample", "all",
+            "--created-time", "none",
+        ],
+    );
+    assert_eq!(out9.manifest.config.units_per_team, 9);
+    let replay = read(&dir9.path().join("replays/match_00000.jsonl"));
+    let frame: serde_json::Value =
+        serde_json::from_str(replay.lines().nth(1).expect("有第一帧")).expect("frame 是 JSON");
+    assert_eq!(
+        frame["units"].as_array().expect("units 数组").len(),
+        18,
+        "2 队 × 9 单位，manifest 与实际单位数一致"
+    );
+}
+
+/// U10：复用输出目录时清理旧 replays/match_*.jsonl（包括 all→1 局与 all→none），
+/// 且不误删无关文件。
+#[test]
+fn reusing_output_dir_cleans_stale_replays() {
+    let dir = tempdir();
+    let base = [
+        "--max-ticks", "2",
+        "--seed-mode", "fixed",
+        "--seed", "7",
+        "--created-time", "none",
+    ];
+
+    let mut first = base.to_vec();
+    first.extend(["--matches", "3", "--replay-sample", "all"]);
+    let out = run_with(dir.path(), &first);
+    assert_eq!(out.replays_written, 3);
+    for i in 0..3 {
+        assert!(dir.path().join(format!("replays/match_{i:05}.jsonl")).is_file());
+    }
+    // 放一个无关文件：清理时不能误删。
+    std::fs::write(dir.path().join("replays/keep.txt"), "keep").expect("写无关文件");
+    std::fs::write(dir.path().join("keep.txt"), "keep").expect("写无关文件");
+
+    // 3 局 all → 1 局 all：旧 match_00001/00002 必须消失。
+    let mut second = base.to_vec();
+    second.extend(["--matches", "1", "--replay-sample", "all"]);
+    run_with(dir.path(), &second);
+    assert!(dir.path().join("replays/match_00000.jsonl").is_file());
+    assert!(!dir.path().join("replays/match_00001.jsonl").exists());
+    assert!(!dir.path().join("replays/match_00002.jsonl").exists());
+    assert!(dir.path().join("replays/keep.txt").is_file());
+    assert!(dir.path().join("keep.txt").is_file());
+
+    // 1 局 all → none：旧回放也必须全部清掉。
+    let mut third = base.to_vec();
+    third.extend(["--matches", "1", "--replay-sample", "none"]);
+    let out = run_with(dir.path(), &third);
+    assert_eq!(out.replays_written, 0);
+    let leftover: Vec<String> = std::fs::read_dir(dir.path().join("replays"))
+        .expect("replays 目录存在")
+        .map(|entry| entry.expect("目录项").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("match_") && name.ends_with(".jsonl"))
+        .collect();
+    assert!(leftover.is_empty(), "none 后不得残留旧回放：{leftover:?}");
+    assert!(dir.path().join("replays/keep.txt").is_file());
+}
+
+/// U25：极端有限的评分参数导致 rating 溢出时，CLI 必须非零失败（不能写 null）。
+#[test]
+fn extreme_scoring_parameters_are_rejected() {
+    let dir = tempdir();
+    let err = common::try_run_with(
+        dir.path(),
+        &[
+            "--matches", "2",
+            "--max-ticks", "5",
+            "--seed-mode", "fixed",
+            "--seed", "7",
+            "--replay-sample", "none",
+            "--baseline-rating", "1.7976931348623157e308",
+            "--points-per-decade", "1.7976931348623157e308",
+        ],
+    )
+    .expect_err("评分参数溢出必须报错");
+    assert!(matches!(err, cli::CliError::BadWeights(_)), "{err}");
+    assert!(err.to_string().contains("溢出"), "{err}");
+    assert!(!dir.path().join("summary.json").exists(), "失败前不应写出 summary");
+}

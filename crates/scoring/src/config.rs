@@ -66,6 +66,62 @@ impl ScoringConfig {
             ..Self::default()
         })
     }
+
+    /// 校验配置是否可安全计算（避免 NaN / 非有限评分写入 `summary.json`）。
+    ///
+    /// 除逐项有限性外，还会用 `[min_strength, max_strength]` 两端检查 rating
+    /// 的最坏情况结果是否有限：即使 baseline / points 各自都是有限 f64，
+    /// 它们的乘积仍可能溢出为 ±inf（极端命令行参数）。
+    pub fn validate(&self) -> Result<(), String> {
+        let weights = [
+            self.weight_win_rate,
+            self.weight_score_share,
+            self.weight_kill_ratio,
+        ];
+        if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err(format!("权重必须是有限非负数，得到 {weights:?}"));
+        }
+        let sum: f64 = weights.iter().sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            return Err(
+                "三个权重之和必须大于 0，否则 strength 恒等于 0.5，评分没有意义".to_string(),
+            );
+        }
+        if !self.win_rate_prior_matches.is_finite() || self.win_rate_prior_matches < 0.0 {
+            return Err(format!(
+                "win_rate_prior_matches 必须是有限非负数，得到 {}",
+                self.win_rate_prior_matches
+            ));
+        }
+        if !self.baseline_rating.is_finite() || !self.points_per_decade.is_finite() {
+            return Err(
+                "--baseline-rating / --points-per-decade 必须是有限数".to_string(),
+            );
+        }
+        if !self.min_strength.is_finite()
+            || !self.max_strength.is_finite()
+            || self.min_strength <= 0.0
+            || self.max_strength >= 1.0
+        {
+            return Err(format!(
+                "min_strength / max_strength 必须是 (0,1) 内的有限数，得到 ({}, {})",
+                self.min_strength, self.max_strength
+            ));
+        }
+        let lo = self.min_strength.min(self.max_strength);
+        let hi = self.min_strength.max(self.max_strength);
+        let low_rating = self.baseline_rating
+            + self.points_per_decade * (lo / (1.0 - lo)).log10();
+        let high_rating = self.baseline_rating
+            + self.points_per_decade * (hi / (1.0 - hi)).log10();
+        if !low_rating.is_finite() || !high_rating.is_finite() {
+            return Err(format!(
+                "评分参数导致 rating 溢出为非有限数（baseline_rating={}，points_per_decade={}）；请减小参数",
+                self.baseline_rating, self.points_per_decade
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

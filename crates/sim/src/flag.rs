@@ -77,8 +77,12 @@ pub(crate) fn resolve_pickups(state: &mut GameState, commands: &[UnitCommand]) {
         match pickup_check(state, command.unit) {
             Ok(flag_id) => {
                 state.spend_ap(command.unit, 1);
+                let unit_pos = state.unit(command.unit).map(|unit| unit.pos);
                 if let Some(index) = state.flags.iter().position(|flag| flag.id == flag_id) {
                     state.flags[index].carrier = Some(command.unit);
+                    if let Some(pos) = unit_pos {
+                        state.flags[index].pos = pos;
+                    }
                 }
                 if let Some(unit) = state.unit_mut(command.unit) {
                     unit.carrying_flag = Some(flag_id);
@@ -272,7 +276,9 @@ fn is_free_for_flag(
     if map.in_any_base(pos.x, pos.y).is_some() {
         return false;
     }
-    // 用 `flag_at` 定位该格上的旗；`exclude_flag` 是为了忽略「正在掉落/正在被拾取」的这面旗。
+    // [BUG-REVIEW-004][已修复] 位置 crates/sim/src/flag.rs:276 / 问题：is_free_for_flag 用内部 Flag.pos 判断旗占用，旗被拾取后 pos 仍停留在旧格（仅 flag_views 归一化），旧格被误当有旗而排除刷旗/掉旗候选 / 严重级别：P2
+    // 只用地面上的旗判断占用（被携带的旗不占用地面格）；`exclude_flag` 是为了忽略
+    // 「正在掉落/正在被拾取」的这面旗本身。
     if let Some(index) = state.flag_at(pos) {
         if Some(state.flags[index].id) != exclude_flag {
             return false;

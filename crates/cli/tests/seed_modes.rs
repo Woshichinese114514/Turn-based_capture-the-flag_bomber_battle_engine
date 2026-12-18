@@ -160,10 +160,38 @@ fn seed_is_ignored_outside_fixed_mode_with_a_warning() {
             "--replay-sample", "none",
         ],
     );
+    assert_eq!(out.manifest.fixed_seed, None, "per-match 忽略 --seed，不得写进 manifest");
+    assert_eq!(out.manifest.seed_plan.fixed_seed, None);
+    assert_eq!(out.manifest.base_seed, Some(5));
     assert!(
         out.warnings.iter().any(|w| w.contains("--seed")),
         "应提示 --seed 被忽略：{:?}",
         out.warnings
     );
     assert!(out.results.iter().all(|r| r.seed != 999));
+}
+
+/// U29：fixed 模式忽略的 --base-seed 不得写入 manifest / seed_plan。
+#[test]
+fn fixed_mode_ignores_base_seed_metadata() {
+    let dir = tempdir();
+    let out = run_with(
+        dir.path(),
+        &[
+            "--matches", "2",
+            "--seed-mode", "fixed",
+            "--seed", "42",
+            "--base-seed", "777",
+            "--replay-sample", "none",
+        ],
+    );
+    assert_eq!(out.manifest.base_seed, None);
+    assert_eq!(out.manifest.seed_plan.base_seed, None);
+    assert_eq!(out.manifest.fixed_seed, Some(42));
+    assert_eq!(out.manifest.seed_plan.fixed_seed, Some(42));
+    assert!(
+        out.warnings.iter().any(|w| w.contains("--base-seed")),
+        "应提示 --base-seed 被忽略：{:?}",
+        out.warnings
+    );
 }
