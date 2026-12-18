@@ -3,6 +3,8 @@
 一个**确定性**的回合制抢旗对战引擎：给定种子与 AI 名单，任何一次评测都能被逐字节复算。
 仓库里没有网络、没有 UI 依赖（Web UI 是纯前端读回放），核心是一条 Rust workspace + 一组 Python 校验脚本。
 
+变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ```text
 固定种子 ─→ mapgen 生成地图 ─→ sim 按固定结算顺序推进 ─→ ReplayBundle(JSONL) ─→ scoring 评分 ─→ 榜单
                                       ↑
