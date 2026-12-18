@@ -374,7 +374,7 @@ def validate_file(path: str, args: argparse.Namespace) -> Report:
                                     lo=I32_MIN, hi=I32_MAX)
                 if bx_ok and by_ok and width and height:
                     bx, by = info["base_x"], info["base_y"]
-                    # [BUG-ATTACK-022] 复现：docs/replay-format.md §8 声称可通过本校验器的最小示例（5×5、base=(2,4)）实际被此处判"阵营区左上角越界"退出 1；问题：文档示例与校验器契约矛盾；严重级别：P3
+                    # [BUG-ATTACK-022][已修复] 复现：docs/replay-format.md §8 声称可通过本校验器的最小示例（5×5、base=(2,4)）实际被此处判"阵营区左上角越界"退出 1；问题：文档示例与校验器契约矛盾；严重级别：P3（已由 T5 修订文档（8bb2871））
                     if not (0 <= bx <= width - 3 and 0 <= by <= height - 3):
                         report.error(first_line, f"阵营区左上角 ({bx},{by}) 越界，3×3 放不下")
                     elif isinstance(terrain, list) and len(terrain) == width * height and _is_int(tid):
