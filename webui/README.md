@@ -47,18 +47,25 @@ Firefox 一般无需额外参数。**页面本身不依赖网络，也不需要�
 - 队伍过滤：事件日志按队伍过滤，下拉项显示「队伍色名（AI 名字）」。
 - 画布：点炸弹格子可选中它（显示十字爆炸范围预览）；点别处取消。缩放：`＋ / 自适应 / −`。
 - 键盘：`空格` 播放/暂停、`←/→` 上/下一帧、`Home/End` 首/末帧。
-  焦点在输入框或下拉框内时不抢按键。
+  焦点在任意表单输入控件（`input`（含 number/range/radio 等）、`select`、`textarea`）或
+  `contenteditable` 元素内时不抢按键；Ctrl/Meta/Alt 组合键也不覆盖。
 
 ## 4. 回放格式约定（查看器视角）
 
 一行一条 JSON（JSONL），顺序为：`init` → 每 tick 一条 `frame` → `end`。
 
-- 契约版本：`engine_version` / `rules_version` / `map_gen_version` 当前均为 `1`。
+- 契约版本：`engine_version = 1` / `rules_version = 2` / `map_gen_version = 1`。
   **版本策略：不认识的版本只给黄色警告，继续渲染** —— 旧 UI 必须还能打开新回放，
-  不认识的事件类型原样显示类型名，不认识的地形编码按空地渲染（并计入控制台警告）。
+  不认识的事件类型原样显示类型名（含 `hasOwnProperty`/`toString`/`constructor` 等原型键也必须按
+  未知事件安全回退），不认识的地形编码按空地渲染（并计入控制台警告）。
 - `init.map.terrain` 行优先，`idx = y * width + x`；编码 `0=空地 1=墙 2=虚空 3+team_id=阵营格`。
   语义：墙=不可进入/挡视线/挡爆炸；虚空（`rules_version >= 2`）**可进入但进入即死**，不挡视线也不挡爆炸。
   UI 只画数据、不重算规则，所以这两者的区别只体现在颜色/图例文案上。
+- 地图尺寸校验：`init.map.width` / `height` 必须是 `1..=65535` 的正整数，且
+  `width * height <= 1 << 22`（常量 `QFR.MAX_MAP_DIM` / `QFR.MAX_MAP_CELLS`，与 Rust 侧对齐）；
+  非法、非整数或超限时告警并回退为 15×15 空地图。中心区域按 `Math.floor(width / 2)` /
+  `Math.floor(height / 2)` 绘制（偶数尺寸不偏移半格）。
+- `bomb_exploded` 事件高亮半径会取整、非负并按地图最大边长裁剪，畸形大半径不会卡死渲染。
 - `frame` 是**全量快照**：`units/flags/bombs/events/scores` 都可能缺失或为 `null`，
   缺失时按空数组/0 处理；`flags[].x/y` 在被携带时等于携带者坐标；`bombs[].timer` 只会出现 `2/1`。
 - `end.winner` 为 `null` 表示平局；缺 `end` 只提示「最终结果未知」，其余照常播放。
@@ -70,10 +77,16 @@ Firefox 一般无需额外参数。**页面本身不依赖网络，也不需要�
 | --- | --- |
 | 单行坏 JSON | 跳过该行 + 顶部提示「已跳过 N 行……（行号）」，其余照常 |
 | 未知 `type` 行 | 忽略并计数提示（可能是新协议字段） |
-| 缺 `init` | 用 15×15 空地图兜底渲染 + 黄色警告（`malformed.jsonl` 走的就是这条路） |
+| 缺 `init` | 用 15×15 空地图兜底渲染 + 黄色警告 |
+| 地图尺寸非法/非整数/超限 | 告警 + 回退 15×15 空地图（不按文件尺寸分配/循环） |
 | `terrain` 长度 ≠ `width*height` | 警告 + 用空地补齐/截断 |
 | 文件里 `init`/`frame`/`end` 一条可用数据都没有 | 顶部红色错误横幅 + 保留兜底画面与全部控件 |
 | `?replay=` 打不开（路径错/权限） | 红色错误横幅说明原因与解决办法，控件仍可用 |
+
+> 当前 `samples/malformed.jsonl` **不是缺 `init` 样例**：第 1 行是合法的 15×15、2 队 `init`，
+> 第 2 行是截断 JSON，第 3 行缺 `type`，第 4 行是未知 type `weather_report`，第 5 行 `frame`
+> 缺必填字段，后面还有空行、正常 `frame` 与 `end`。页面会跳过/忽略坏行并提示，仍渲染首行
+> `init` 的地图；不要把它当作「无可用 init」或「第 1 行 init 被截断」的素材。
 
 ## 5. 队伍颜色与命名（一致性约定）
 
@@ -97,10 +110,14 @@ Firefox 一般无需额外参数。**页面本身不依赖网络，也不需要�
 | --- | --- |
 | `window.__QFR_READY__` | `true` 表示已完成首帧渲染 |
 | `window.__QFR_STATUS__` | `{ file, ticks, totalTicks, teams, currentTick, currentIndex, speed, playing, warnings[], errors[], badLines, map:{width,height}, rendered, error }` |
-| `window.__QFR_ERROR__` | 加载失败时的错误文本（成功时不设置） |
+| `window.__QFR_ERROR__` | 加载失败时的错误文本；成功加载新回放时清除（非致命坏行不设置） |
 
 辅助调试入口：`QFR.app.refreshStatus()`（重绘并回写状态）、`QFR.app.loadText(text, name)`
 （直接喂一段回放文本）、`QFR.app.enableTestError(msg)`（人为触发错误横幅）。
+
+加载状态切换时同步错误横幅：致命失败（如空文件、无可用 init/frame）设置 `__QFR_ERROR__`
+并显示 `#errorBanner`，`__QFR_STATUS__.error` 反映 `loadError`；随后成功加载另一份回放会清除
+`__QFR_ERROR__` 并隐藏旧横幅（不会残留上一次的错误）。
 
 ## 7. 自测结论（chromium 无头，2025 实测）
 
@@ -121,11 +138,22 @@ chromium --headless --no-sandbox --disable-gpu --allow-file-access-from-files --
 node webui/.selfcheck/cdp_check.js '../samples/demo_2p.jsonl' 12 webui/screenshots/demo_2p.png
 ```
 
+> 说明：下表是 2025 年 Chromium 无头自测的历史记录。2026-12-18 T4/T5 回归环境**没有 chromium**，
+> Chromium 截图与交互未重跑；新增的浏览器无关回归命令为：
+>
+> ```bash
+> node webui/tests/node_tests.js
+> ```
+>
+> 它用最小 DOM/Canvas 桩覆盖地图尺寸上限、加载错误状态、键盘表单豁免、畸形 query、
+> 未知事件原型键、爆炸半径裁剪与偶数尺寸中心坐标等（U04/U11/U12/U13/U14/U15/U30）。
+> 另外 U20 重新生成了 `samples/`（修正炸弹击杀 `by`），截图中的演示内容可能早于本次样例更新。
+
 | # | 样例 | 结果 | 截图 |
 | --- | --- | --- | --- |
 | 1 | `demo_2p.jsonl`（2 队 24 tick，12 种事件全覆盖） | ✅ `ready=true`，`tick=12`，地图/阵营区/中心虚线圆/单位+HP 点/旗/事件日志（3 行）/分数牌全部可见，`rendered=6`，无 console 错误 | `screenshots/demo_2p.png` |
 | 1b | 同上末帧 `&tick=24` | ✅ 10 条事件、末帧显示「最终结果：蓝队 获胜」与击杀/死亡，`rendered=6` | `screenshots/demo_2p_result.png` |
-| 2 | `malformed.jsonl`（坏行 + 无可用 `init`） | ✅ 不崩溃：提示「已跳过 1 行……行号：2」+ 黄色警告 2 条，15×15 空地图兜底渲染，控件可用 | `screenshots/malformed_jsonl.png` |
+| 2 | `malformed.jsonl`（首行合法 `init`，后续含坏行/未知类型/缺字段 frame） | ⚠️ 旧记录已过时：当前样例首行是合法 15×15 `init`，不应走「无可用 init」分支；Node 回归覆盖容错/跳过坏行，Chromium 截图待有无浏览器环境时重跑 | `screenshots/malformed_jsonl.png`（旧图，待重跑） |
 | 3 | `version_mismatch.jsonl`（`engine_version=99`） | ✅ 黄色版本警告 2 条，渲染继续（`rendered=6`，`tick=5`） | `screenshots/version_mismatch.png` |
 | 4 | `demo_3p.jsonl`（3 队） | ✅ `teams=3`、3 张分数牌、`rendered=9`，三处阵营区各自配色正确 | `screenshots/demo_3p.png` |
 
@@ -153,6 +181,7 @@ webui/
 ├── js/main.js              # 装配、渲染调度（rAF 合并）、播放循环、加载流程、就绪钩子
 ├── .selfcheck/cdp_check.js # 无头验收小工具（CDP 断言 + 截图，非页面运行时依赖）
 ├── .selfcheck/interact_demo.js # 交互回归脚本（由 cdp_check.js --script= 注入执行）
+├── tests/node_tests.js     # 浏览器无关的 Node 模块/桩回归测试（T4 新增）
 ├── screenshots/            # 第 7 节表格里的 5 张截图
 └── README.md
 ```
@@ -168,9 +197,11 @@ webui/
    建议按需截取片段。
 5. `?tick=N` 若该 tick 不存在（回放有断号），会跳到**不超过 N 的最近一帧**；信息面板同时显示
    「帧序号」与「tick 值」，避免误读进度。
-6. 协议字段以 `docs/replay-format.md` 为准；本 UI 只读不校验写。已确认 3 个正常样例与文档一致，
-   未发现需要引擎侧修改的协议问题（唯一可疑者是 `samples/malformed.jsonl` 第 1 行 `init` 被截断，
-   属于样例本身有意构造的坏数据）。
+6. 协议字段以 `docs/replay-format.md` 为准；本 UI 只读不校验写。当前 `samples/malformed.jsonl`
+   首行是合法 `init`（15×15、2 队），故意构造的缺陷在后续行（截断 JSON、缺 `type`、未知类型、
+   缺字段 `frame` 等），不是 `init` 被截断；它仍是有意构造的坏数据样例，不要「修好」。
+   当前环境无 chromium，WebUI 回归以 `node webui/tests/node_tests.js` 为准，
+   Chromium 截图/交互验收待有浏览器环境时补跑。
 
 ## 10. 验收阶段的修复与截图复现（Lead）
 

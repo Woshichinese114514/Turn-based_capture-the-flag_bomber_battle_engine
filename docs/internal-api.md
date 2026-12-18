@@ -96,7 +96,7 @@ pub struct MatchResult { pub match_index: u32, pub seed: u64, pub map_gen_versio
 impl MatchResult { pub fn team_count(&self) -> usize; pub fn is_winner(&self, TeamId) -> bool;
                    pub fn is_draw(&self) -> bool; pub fn ai_name_of(&self, TeamId) -> &str; }
 
-pub const ENGINE_VERSION: u32 = 1;  pub const RULES_VERSION: u32 = 1;
+pub const ENGINE_VERSION: u32 = 1;  pub const RULES_VERSION: u32 = 2;
 ```
 
 > `MatchResult.winner == None` 表示平局。数组字段（scores/kills/deaths/ai_names）**下标即队伍 ID**。
@@ -157,8 +157,21 @@ impl MapData {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum MapGenError { /* 尺寸过小、队伍数非法、密度非法、连通性修复失败等，消息必须人类可读 */ }
+pub enum MapGenError {
+    UnsupportedVersion(u32),
+    BadTeamCount(u8),
+    BadDensity { wall: u8, void: u8 },
+    MapTooSmall { width: u16, height: u16, teams: u8, min: u16 },
+    MapTooLarge { width: u16, height: u16, cells: usize, max_cells: usize },
+    BaseLayout(String),
+    ConnectivityFailed(String),
+    CenterUnplayable { width: u16, height: u16, radius: u8 },
+}
 ```
+
+> **修复同步（T4）**：`MapGenError::CenterUnplayable` 是新增变体：中心区域找不到任何
+> 合法刷旗格（必须可走且不属于任何阵营区）时明确报错，不再生成整局无旗的地图。
+> 8×8、3 队、`wall_density_percent = 100` 会挖出合法中心格，不会触发该错误。
 
 **阵营区左上角约定（mapgen 与 sim/UI 必须一致）**：
 
@@ -210,6 +223,8 @@ pub enum SimError {
     #[error("地图生成失败：{0}")] MapGen(#[from] mapgen::MapGenError),
     #[error("不支持的地图生成版本 {0}")] UnsupportedMapGenVersion(u32),
     #[error("地图数据非法：{0}")] BadMap(String),
+    #[error("--units-per-team / rules.units_per_team 必须在 1..={max} 之间（阵营区最多容纳 {max} 个单位），得到 {got}")]
+    BadUnitsPerTeam { got: u8, max: usize },
 }
 
 pub struct Sim { /* private */ }
@@ -232,6 +247,13 @@ pub struct PlayOutcome { pub result: MatchResult, pub replay: Option<ReplayBundl
 pub fn play(config: MatchConfig, ais: Vec<Box<dyn TeamAi>>, collect_replay: bool)
     -> Result<PlayOutcome, SimError>;
 ```
+
+> **修复同步（T4）**：`Sim::new` 的冻结签名仍为 `Result<Self, SimError>`，没有变化；
+> 它现在还会拒绝 `rules.units_per_team == 0` 或超过 `base_size^2`（默认 9），
+> 返回 `SimError::BadUnitsPerTeam`，不再静默截断多余单位。`GameState::new` 是 `sim`
+> 内部 `pub(crate)` 接口（不在本冻结公共 API 内），返回类型由 `Self` 改为
+> `Result<Self, SimError>`，同样执行单位数上限校验。`TeamAi` / `Observation` /
+> `TeamActions` / `UnitCommand` / `Action` 等冻结签名未变。
 
 `ReplayBundle::to_jsonl` 必须输出：`init` 行 + 每帧一行 `frame` + 最后 `end` 行，行尾 `\n`，
 与 `docs/replay-format.md` 完全一致（这是 Web UI 的输入，**格式错一个字都是 bug**）。
@@ -372,6 +394,11 @@ pub fn compute_rating(strength: f64, config: &ScoringConfig) -> f64;
 pub fn compute_strength(win_rate: f64, avg_score_share: f64, avg_kill_ratio: f64,
                         config: &ScoringConfig) -> f64;
 
+impl ScoringConfig {
+    pub fn for_teams(teams: u8) -> Result<Self, ScoringError>;
+    pub fn validate(&self) -> Result<(), String>;   // 权重/先验/端点有限性 + rating 最坏情况溢出校验
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome { Win, Draw, Loss }
 pub trait OutcomeRule { fn outcome(&self, result: &MatchResult, team: TeamId) -> Outcome; }
@@ -401,9 +428,13 @@ pub fn aggregate(results: &[MatchResult], teams: u8, rules_version: u32,
 （`ScoringReport.teams` 标注体系；禁止跨体系比较）。算法细节与公式推导写在
 `docs/scoring.md` 与 `crates/scoring/src/lib.rs` 的注释里。
 
+> **修复同步（T4）**：`ScoringConfig::validate` 是新增校验方法（CLI 在运行前调用，
+> 非法或会导致 rating 溢出的参数以非零退出码拒绝）；`compute_rating` 对绕过校验的
+> 极端有限参数也保证返回有限值，禁止输出 `null`/`inf`。
+
 ## 6. `cli`（负责人：rust-cli；写 `crates/cli/**`、`README.md`）
 
-CLI 内部结构由负责人决定，但**对用户可见的行为必须与 `docs/rules.md` 第 7 节完全一致**：
+CLI 内部结构由负责人决定，但**对用户可见的行为必须与 `docs/rules.md` 第 11 节完全一致**：
 子命令 `run`、参数名、三种种子模式的语义、输出目录四件套
 （`manifest.json` / `summary.json` / `matches.jsonl` / `replays/`）。
 

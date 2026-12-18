@@ -56,6 +56,23 @@ rating = baseline_rating + points_per_decade * log10(odds)
 因为 `log10` 的底数是 10 且系数是 500，所以 **rating 每 +500 ⇔ odds ×10 ⇔ 实力强 10 倍**，
 这正是需求要的语义。分数可以小于 0（strength 很小时），符合「可正可负」。
 
+### 2.1 配置校验与有限性保证（T4 修复同步）
+
+CLI 在开跑前调用 `ScoringConfig::validate()`，非法或会溢出的配置会以非零退出码拒绝
+（错误信息形如 `评分参数非法：...`）：
+
+- 三个权重必须有限且 ≥ 0，权重之和必须 > 0 且有限（合法输入下 strength 仍是 [0,1] 凸组合）；
+- `win_rate_prior_matches` 必须有限且 ≥ 0；
+- `baseline_rating` 与 `points_per_decade` 必须有限；
+- `min_strength` / `max_strength` 必须是 `(0,1)` 内的有限数；
+- 用 `[min_strength, max_strength]` 两端预计算 rating，结果必须有限。即使每个参数各自有限，
+  极端组合（例如 `baseline_rating` 与 `points_per_decade` 都取接近 `f64::MAX`）仍可能相乘溢出，
+  这类配置会被拒绝。
+
+`compute_rating` 对绕过校验的极端输入也有防御：非法/非有限 strength 回退 `1000.0`，
+非有限的 `baseline_rating` / `points_per_decade` 回退默认值，最终结果若溢出则钳制到
+`±f64::MAX`。因此返回值始终有限，`summary.json` 中不会出现 `null` 或无穷大 rating。
+
 ## 3. 为什么 2 队与 3 队必须分成两套体系
 
 `strength` 的参照系是「**平均水平的对手**」，而平均的含义随队伍数变化：

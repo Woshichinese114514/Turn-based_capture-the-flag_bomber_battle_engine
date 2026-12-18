@@ -33,15 +33,19 @@
   - 生成后**必须 BFS/DFS 校验连通性**：每个阵营区到中心区域至少一条通路。
     不通则用**同一个 RNG 继续抽**（继续在本 RNG 上迭代，不要换种子、不要重新开 RNG——
     换种子会破坏「种子 → 地图」的确定性契约）。
-  - 中心区域不能全是墙；阵营区 3×3 不能与墙/虚空重叠。
+  - 中心区域必须至少有一个合法刷旗格（可走且不属于任何阵营区，不能被墙/虚空/阵营格占满）；
+    否则返回 `MapGenError::CenterUnplayable`，不能生成整局无旗的地图。
+    阵营区 3×3 不能与墙/虚空重叠。
   - 生成算法定型后**不要原地修改**：要改就加 `generate_v2` 并升 `MAP_GEN_VERSION`。
 
 ## 2. 单位与行动点
 
 - 每队 **3 个单位**（`units_per_team = 3`）。
 - 每个单位 HP **3**、上限 3、**无回血**，命中一次扣 1。
-- 死亡：HP 归 0 → 进入复活倒计时 **10** tick；每个 tick 减 1；到 0 时在己方 3×3 阵营内找空格复活，
-  复活后满血 3。**若阵营满员，则留在倒计时 0 的状态，下个 tick 继续尝试**（不要卡死、不要刷到阵营外）。
+- 死亡：HP 归 0 → 进入复活倒计时 **10** tick；**死亡当 tick 不递减**刚进入的倒计时，从下一个 tick
+  起每个 tick 减 1；到 0 时在己方 3×3 阵营内找空格复活，复活后满血 3。因此**死亡 tick 与复活
+  tick 相差 10**（如 tick 1 死亡，tick 11 复活）。**若阵营满员，则留在倒计时 0 的状态，下个
+  tick 继续尝试**（不要卡死、不要刷到阵营外）。
 - 死亡来源有两种，都必须走同一条「进入复活倒计时」的路：
   - HP 归 0（被攻击/被炸弹）→ 击杀数记给致死者（炸弹记给放炸弹的队伍，包括自炸/友伤）；
   - **站到虚空格上**（`rules_version >= 2`，见 §1 与 §9 第 3 步）→ 环境致死，`by = null`，
@@ -56,7 +60,9 @@
   | 放炸弹 | 1 | 放在自己当前格；阵营内禁止 |
   | 拾旗 | 1 | 必须站在旗的格子上 |
   | 等待 | 0 | 默认兜底 |
-- 攻击后仍可继续移动/放炸弹/拾旗（只要还有 AP）。
+- 同一 tick 内的动作按 §9 的固定顺序结算：**移动 → 攻击 → 放炸弹 → 拾旗**，每个动作消耗对应 AP。
+  因此攻击之后**本 tick 不能回头移动**，但若还有剩余 AP，仍可在后续阶段放炸弹/拾旗；跨 tick 时
+  AP 会重置，攻击不会限制下回合移动。
 
 ## 3. 攻击
 
@@ -156,7 +162,9 @@
 - 默认 `WinCondition::HighestScore`：**最高分唯一** → 该队胜；**多队并列最高** → 平局
   （`winner = null`）；否则为负。
 - 留钩子：`WinCondition::HighestScoreThenKills`（并列时比击杀，再并列仍为平局）；
-  `all_dead_loses`（可选：全灭判负，默认关闭）。
+  `all_dead_loses`（可选，默认关闭）。启用时**无存活单位的队伍被排除出胜者候选**（全灭判负），
+  剩余有存活单位的队伍按上述胜条件判定；**若全部队伍均全灭则平局**（`winner = null`）。
+  存活队伍数 ≤ 1 时会在 tick 结算末尾提前结束。
 - 平局/胜负的最终分类由 `scoring::OutcomeRule` 再做一次（默认 `HighestScoreRule`，与上一条一致），
   便于将来替换成 ELO/TrueSkill 风格规则。
 
@@ -167,6 +175,8 @@
 2. 按**轮换顺序**让每队 AI 决策并收集动作：
    顺序为 `(tick + slot) % teams`（tick 从 1 起），即多队时行动顺序每回合轮换，避免固定先手优势。
    给 AI 的 `Observation` 必须是**本 tick 决策前**的状态快照。
+   收集指令时校验 `command.unit` 必须属于当前决策队伍；不属于本队的指令被拒绝并记
+   `illegal_action`，不进入结算（AI 不能代控敌方单位）。
 3. 统一结算移动（第 7 节）→ **虚空致死** → 攻击 → 放炸弹 → 拾旗。
    - 「虚空致死」紧跟移动：只要某存活单位**所在格**是 `Void`，就当场死亡（生成 `unit_died`，
      `by = null`，即环境致死，不计入任何队伍的击杀数）。
@@ -174,10 +184,11 @@
      按单位 ID 稳定顺序结算，保证同种子同回放。
      必须放在攻击之前：死人不该在同一 tick 继续开火（否则「跳坑」会变成「一次免费的突进」）。
 4. 炸弹倒计时减 1，减到 0 的立刻结算爆炸（十字、被墙阻挡、阵营免疫、友伤）。
-5. 复活倒计时减 1，到 0 的尝试在己方阵营复活（阵营满员则延后）。
+5. 复活倒计时减 1，到 0 的尝试在己方阵营复活（阵营满员则延后）。死亡当 tick 不递减刚进入
+   的倒计时（见第 2 节），保证死亡 tick 到复活 tick 间隔 10。
 6. 旗刷新检查（第 5 节）。
 7. 得分检查（携带者在己方阵营 → +1，旗消失）。
-8. 胜负/结束检查（达到 `max_ticks` 则 `is_over`）。
+8. 胜负/结束检查（达到 `max_ticks`，或启用 `all_dead_loses` 且存活队伍数 ≤ 1，则 `is_over`）。
 9. 构造并返回 `RenderFrame`。
 
 **随机性纪律**：整局只用构造时用 `seed` 初始化的**同一个** `sim::Rng`；
@@ -214,6 +225,9 @@
   `mapgen_splitmix64_is_not_the_one_shot_hash` 测试专门钉死这条差别。
 - 每局的完整种子（地图种子 + ai_seeds）必须写进 `matches.jsonl` 与该局 `ReplayInit`，
   以便单局复现。
+- `manifest.json` 只记录当前模式**生效**的种子字段：顶层未使用的 `base_seed` / `fixed_seed`
+  省略（不写 `null`），`seed_plan` 中对应字段为 `null`；被忽略的命令行参数仍记录在
+  `warnings` 中（例如 `per-match` 下给出的 `--seed`）。
 
 ## 11. CLI 规范
 
@@ -228,15 +242,20 @@ qfr run [OPTIONS]
 | `--teams N` | 2 | 队伍数，只允许 2 或 3 |
 | `--ai N=name` | 未指定者 = `random` | 第 N 队用哪个 AI，可重复；名字必须在注册表里 |
 | `-o`, `--out DIR` | `out` | 输出目录（不存在则创建） |
-| `--replay-sample all\|none\|N` | `all` | 回放保存策略：全部 / 不存 / 前 N 局 |
+| `--replay-sample all\|none\|N` | `all` | 回放保存策略：全部 / 不存（`none` 与 `0` 等价） / 前 N 局；`none`/`0` 不写新回放 |
 | `--map-gen-version N` | 1 | 地图生成版本（不支持时明确报错） |
 | `--seed-mode per-match\|fixed-random\|fixed` | `per-match` | 见第 10 节 |
 | `--seed N` | — | `fixed` 模式必填，其他模式忽略并给出提示 |
 | `--base-seed N` | — | 让随机种子序列可复现 |
 | `--jobs N` | 0 | 并行线程数，0 = 自动 |
 | `--map-width/--map-height N` | 25 | 地图尺寸 |
-| 评分权重 | 见 `ScoringConfig` | `--weight-win-rate/--weight-score-share/--weight-kill-ratio/--baseline-rating/--points-per-decade` |
-| `--units-per-team N` | 3 | 预留；默认 3，非 3 时警告规则未针对该值调参 |
+| 评分权重 | 见 `ScoringConfig` | `--weight-win-rate/--weight-score-share/--weight-kill-ratio/--baseline-rating/--points-per-decade`；非法参数（负权重、权重和为 0、非有限值或导致 rating 溢出）在运行前拒绝并非零退出 |
+| `--units-per-team N` | 3 | 合法范围 `1..=9`（3×3 阵营容量）；`0` 或 `>9` 由 CLI 与 `sim` 明确报错拒绝，不再静默截断；非 3 时仍提示规则未针对该值调参 |
+| `--created-time none\|TEXT` | 当前时间 | `none` 完全省略 manifest 的时间字段（便于逐字节复现）；其他字符串原样写入 `created_time` |
+| `--quiet` | 关闭 | 不打印人类可读汇总表，四件套照常写入 |
+
+- 复用已有 `--out` 时，写盘前会清理 `<out>/replays/` 下旧的 `match_*.jsonl`（包括
+  `--replay-sample none`/`0` 分支），目录中的其他无关文件保持不动。
 
 用法示例（README 里要有这三条）：
 
@@ -264,12 +283,15 @@ qfr run [OPTIONS]
   replays/match_00000.jsonl ...  回放（init/frame/end）
 ```
 
-- `manifest.json`：引擎/规则/地图生成版本、创建时间、种子模式、`base_seed`、`fixed_seed`、
-  解析后的种子信息（模式、base_seed、前几个种子样本、总数）、完整配置（局数、max_ticks、队伍数、
-  每队 AI、地图尺寸、评分权重、`--jobs`、`--replay-sample`）。
-- `summary.json`：`ScoringReport`（含 `teams` 与权重，明确标注分数所属体系）。
+- `manifest.json`：引擎/规则/地图生成版本、创建时间、种子模式、当前模式生效的 `base_seed` /
+  `fixed_seed`（未生效字段省略）、解析后的种子信息（模式、生效的 base_seed/fixed_seed、
+  前几个种子样本、总数；未使用字段为 `null`）、完整配置（局数、max_ticks、队伍数、每队 AI、
+  地图尺寸、评分权重、`--jobs`、`--replay-sample`）。`warnings` 记录被忽略参数等非致命提示。
+- `summary.json`：`ScoringReport`（含 `teams` 与权重，明确标注分数所属体系）；评分配置已通过
+  有限性与溢出校验，`rating` 始终是有限数值，不写 `null`。
 - 写入要求：**先并行跑完、把结果与回放在内存收集，再单线程统一写盘**；
   `matches.jsonl` 按局索引升序、回放按局索引编号，方便查单局。
+- 复用 `--out` 时清理旧的 `replays/match_*.jsonl`（含 `--replay-sample none`/`0`），不误删无关文件。
 
 ## 13. 基线 AI 规格
 
@@ -290,6 +312,9 @@ qfr run [OPTIONS]
 （受威胁的旗占格不拾、空闲单位全员拦截、移动后同 tick 攻击、团队护送/支援等），
 设计与 A/B 数据见 `crates/ai/src/vanguard.rs` 与 `docs/ai-experiments-vanguard.md`。
 
+AI 预测炸弹危险格时必须以 `Observation` 的 `BombView.radius` 为准，不得写死当前规则数值
+（默认 `bomb_fuse = 2` 下与旧实现行为等价，将来规则参数变化时保持保守预测）。
+
 ## 14. 测试清单（必须覆盖）
 
 `mapgen`：
@@ -308,7 +333,8 @@ qfr run [OPTIONS]
 9. 撞墙不消耗 AP（撞人消耗 AP）——这条容易被误实现，必须有测试。
 10. 死亡掉旗：携带者死亡，旗落在 3×3 内合法格（非墙非虚空非阵营、**且不是死亡格本身**）；
     3×3/5×5/中心/死亡格/退场 五级兜底各有断言。
-11. 复活：死亡后 10 tick 复活、满血、在己方阵营内；阵营满员时延后。
+11. 复活：死亡后 10 tick 复活（死亡当 tick 不递减，死亡 tick 与复活 tick 相差 10）、满血、
+    在己方阵营内；阵营满员时延后。
 12. 得分：携带旗进入己方阵营 → 队伍 +1、旗消失、产生 `score` 事件。
 13. 炸弹：放置后 2 tick 爆炸、十字半径 2、被墙阻挡、阵营内免疫、友伤生效、计时值只出现 2/1。
 14. 整局可复现：同配置跑两次，`ReplayBundle::to_jsonl()` 输出逐字节相同。
@@ -345,3 +371,23 @@ qfr run [OPTIONS]
     见 `crates/cli/src/textwidth.rs` 的单测）。
 
 Web UI 的测试见 `webui/README.md`。
+
+### 本次修复新增回归（T4，对应 U01–U34）
+
+- 击杀统计：`kill_credit_counts_self_and_friendly_fire_but_not_void`、
+  `bomb_self_and_friendly_fire_deaths_credit_owner_team`（自炸/友伤记给致死者队伍，`by = None` 不计）。
+- 复活间隔与满员延后：`dead_unit_respawns_on_tenth_tick_in_own_base`（tick 1 死亡 → tick 11 复活）、
+  `respawn_is_delayed_while_own_base_is_full`。
+- AI 越权指令：`team_ai_cannot_command_enemy_units`（伪造 TeamAi 提交敌方单位命令被拒并记 `illegal_action`）。
+- 全灭判负：`all_dead_loses_rule_excludes_eliminated_teams` 及 `winner_rules_cover_ties_and_kill_tiebreak` 的存活掩码断言。
+- 旗帜候选与坐标同步：`carried_flag_old_cell_is_available_for_new_flags`、
+  `carried_flag_view_coordinates_follow_carrier`。
+- 地图中心可刷旗：`tiny_full_wall_map_still_has_a_legal_flag_cell`、
+  `center_region_without_any_non_base_cell_is_rejected`（对应 `MapGenError::CenterUnplayable`）。
+- 单位数上限：`units_per_team_over_base_capacity_is_rejected`（sim 与 cli 边界测试）。
+- AI 名一致：`init_and_end_report_ai_names_from_config`（空配置下 init 与 end 同名同长度）。
+- 旧回放清理：`reusing_output_dir_cleans_stale_replays`（all→all、all→none 无残留且保留无关文件）。
+- 种子元数据：`fixed_mode_ignores_base_seed_metadata`、`seed_is_ignored_outside_fixed_mode_with_a_warning`。
+- 评分有限性：`extreme_finite_config_never_produces_non_finite_rating`、
+  `extreme_scoring_parameters_are_rejected`、`scoring_config_overrides_and_rejects_bad_weights`。
+- AI 炸弹危险格：`bomb_cells_uses_bomb_view_radius_and_does_not_hardcode_fuse`（raider / vanguard）。

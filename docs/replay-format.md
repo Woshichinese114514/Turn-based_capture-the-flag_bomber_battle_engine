@@ -16,8 +16,13 @@
 - 校验工具：`tools/validate_replay.py`（Python，对任意 `.jsonl` 回放做结构校验）
 - 手写样例：`samples/demo_2p.jsonl`、`samples/demo_3p.jsonl`（供 Web UI 开发期使用，
   由 `tools/make_demo_replay.py` 生成；真实回放由 `cli run --out <dir>` 产出到 `<dir>/replays/`。
-  另有 `samples/malformed.jsonl`（畸形行容错）与 `samples/version_mismatch.jsonl`（版本不匹配警告），
-  两者也是 Web UI 的容错测试素材）
+  两者是合法回放，可与引擎产物一样通过校验器；炸弹击杀事件的 `by` 记录放置者单位 ID。）
+- 故意坏数据：`samples/malformed.jsonl` 与 `samples/version_mismatch.jsonl`，只用于容错/反例测试，
+  **不要把它们「修好」**：
+  - `malformed.jsonl` 首行是合法 `init`（15×15、2 队），第 2 行起故意包含截断 JSON、缺 `type` 的行、
+    未知事件类型行、缺少必填字段的 `frame`、空行等；应被校验器判失败，Web UI 则应跳过坏行并继续渲染。
+  - `version_mismatch.jsonl` 故意写 `engine_version = 99`，且 `init.map.map_gen_version = 7`
+    与顶层 `map_gen_version = 1` 不一致；用于触发版本不匹配/一致性告警。
 
 ---
 
@@ -73,6 +78,9 @@
   "seed": 1234567890123
 }
 ```
+
+> **注意**：上面这段只演示字段形状。5×5 地图放不下两个 3×3 阵营区（`base=(2,4)` 会越界），
+> 因此它不能通过 `tools/validate_replay.py`；可被校验器通过的最小示例见第 8 节。
 
 字段说明：
 
@@ -244,7 +252,17 @@ tick 12 · 移动冲突：单位 [1,4] 同时想进入 (5,5)，双方留在原�
 
 ## 7. 版本号与容错
 
-- 三个版本号在 `manifest.json`、`summary.json`、回放 `init` 行**三处都必须存在**。
+- 三个版本号在 `manifest.json`、`summary.json`、回放 `init` 行**三处都必须存在**；
+  `matches.jsonl` 每行的 `map_gen_version`、`init.map.map_gen_version` 也必须与 `init` 顶层一致，
+  `end.map_gen_version` 必须与 `init` 的 `map_gen_version` 一致。
+- `init.seed` 是可选字段（缺失按 0 处理，`end.seed` 才是权威）；存在时必须是 u64 范围内的整数。
+  `tools/validate_replay.py` 不再把缺失的 `seed` 报为错误。
+- **校验器字段类型/范围**（T4 修复同步）：`tools/validate_replay.py` 会校验 `init`/`map`/`teams`/
+  `frame` 的 units/flags/bombs/events 及 `end` 的必填字段类型与范围（例如 `hp` 为 0..=3 的整数、
+  `team`/`team_id` 为整数、`carrying_flag` 为整数或 `null`、`attacked_this_turn` 为布尔、
+  `bombs[].timer` 只允许 1/2、坐标在图内、地形码合法、旗与携带者坐标/字段一致、阵营区 3×3
+  地形与 `teams[]` 自洽等）。非法 UTF-8、超长整数、非法 JSON、非对象 JSON 行、不可哈希字段
+  等都会被收集为 ERROR 并继续检查其余内容，不再以 traceback 崩溃。
 - Web UI 解析策略：
   - `map_gen_version` 不是已知版本（当前为 `1`）→ **显示警告横幅**，仍尽量渲染（地形编码按本表解释）。
   - `rules_version` 高于已知版本（当前为 `2`）→ 同样只警告不拒绝：UI 只画数据，不重算规则，
@@ -257,17 +275,16 @@ tick 12 · 移动冲突：单位 [1,4] 同时想进入 (5,5)，双方留在原�
 
 ## 8. 最小可用示例
 
-一份可被 `tools/validate_replay.py` 通过的最小回放（2 队、2 tick、5×5 地图）：
+一份可被 `tools/validate_replay.py` 通过的最小回放（2 队、2 tick、8×8 地图，0 error / 0 warning）：
 
-> **注意：这是「格式示例」，不是引擎的真实产物。** 真实地图受 `mapgen` 约束：边长至少 8
-> （要放下 3 个互不重叠的 3×3 阵营区），且阵营区左上角遵循
-> `docs/internal-api.md` 第 2 节的公式（2 队为 `(1,1)` 与 `(width-4,height-4)`）。
-> 因此下面这份 5×5、`base=(0,0)/(2,4)` 的数据**只用于演示字段形状与解析容错**，
-> 引擎永远不会生成它；写解析器时不要把它当成合法性判据。
+> **注意：它仍是「格式示例」，不是 `mapgen` 用种子 42 生成的产物。** 8×8 是最小可用尺寸，
+> 阵营区左上角遵循 `docs/internal-api.md` 第 2 节的公式（2 队为 `(1,1)` 与 `(4,4)`），
+> 地形数组里对应 3×3 格分别为 `TeamBase(0)` 与 `TeamBase(1)`，其余为空地；
+> 这份布局满足校验器的结构与一致性约束，但真实对局地形由 `mapgen` 决定。
 
 ```text
-{"type":"init","engine_version":1,"rules_version":2,"map_gen_version":1,"map":{"width":5,"height":5,"map_gen_version":1,"terrain":[3,3,3,1,2,3,3,3,0,0,3,3,3,0,1,0,0,0,0,0,1,0,4,4,4]},"teams":[{"team_id":0,"ai_name":"random","base_x":0,"base_y":0},{"team_id":1,"ai_name":"defender","base_x":2,"base_y":4}],"max_ticks":300,"flag_spawn_interval":5,"center_radius":4,"seed":42}
-{"type":"frame","tick":1,"scores":[0,0],"units":[],"flags":[],"bombs":[],"events":[]}
-{"type":"frame","tick":2,"scores":[1,0],"units":[],"flags":[],"bombs":[],"events":[{"type":"score","team":0,"unit":0,"flag":0,"new_score":1}]}
+{"type":"init","engine_version":1,"rules_version":2,"map_gen_version":1,"map":{"width":8,"height":8,"map_gen_version":1,"terrain":[0,0,0,0,0,0,0,0,0,3,3,3,0,0,0,0,0,3,3,3,0,0,0,0,0,3,3,3,0,0,0,0,0,0,0,0,4,4,4,0,0,0,0,0,4,4,4,0,0,0,0,0,4,4,4,0,0,0,0,0,0,0,0,0]},"teams":[{"team_id":0,"ai_name":"random","base_x":1,"base_y":1},{"team_id":1,"ai_name":"defender","base_x":4,"base_y":4}],"max_ticks":300,"flag_spawn_interval":5,"center_radius":4,"seed":42}
+{"type":"frame","tick":1,"scores":[0,0],"units":[{"id":1,"team":0,"x":1,"y":1,"hp":3,"alive":true,"respawn_timer":0,"carrying_flag":null,"attacked_this_turn":false}],"flags":[],"bombs":[],"events":[]}
+{"type":"frame","tick":2,"scores":[1,0],"units":[{"id":1,"team":0,"x":1,"y":1,"hp":3,"alive":true,"respawn_timer":0,"carrying_flag":null,"attacked_this_turn":false}],"flags":[],"bombs":[],"events":[{"type":"score","team":0,"unit":1,"flag":1,"new_score":1}]}
 {"type":"end","match_index":0,"seed":42,"map_gen_version":1,"ticks":2,"scores":[1,0],"kills":[0,0],"deaths":[0,0],"winner":0,"ai_names":["random","defender"]}
 ```

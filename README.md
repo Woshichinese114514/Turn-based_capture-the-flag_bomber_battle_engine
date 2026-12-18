@@ -38,9 +38,12 @@ tools/
   acceptance.sh       五关验收脚本（全量测试 → 批量对局 → 回放校验 → 版本一致性 → Web 无头取证）
   shot.js             无头取证工具（CDP：等 __QFR_READY__ → 断言 __QFR_STATUS__ → 截图）
   make_demo_replay.py 生成 samples/ 下的示例回放
+  tests/test_tools.py Python 工具回归测试（标准库 unittest，无需虚拟环境）
 samples/      demo_2p.jsonl / demo_3p.jsonl / malformed.jsonl / version_mismatch.jsonl
 webui/        纯前端回放播放器（读 out/<run>/replays/*.jsonl）
+  tests/node_tests.js Web UI 模块/最小 DOM 桩回归测试（Node，不依赖浏览器）
 scripts/cargo  cargo 包装脚本（把 CARGO_HOME 指到仓库内可写目录，见下文）
+BUG_REPORT.md  质量审查与攻击测试的统一 bug 报告集（T1–T5）
 ```
 
 ## 快速开始
@@ -105,10 +108,27 @@ python3 tools/check_versions.py out/fixed_100                               # ma
 ```
 
 `samples/demo_2p.jsonl`、`samples/demo_3p.jsonl` 是可直接喂给 Web UI 的小回放；
-`malformed.jsonl` 与 `version_mismatch.jsonl` 是**故意坏掉**的样本，用来验证校验器真的会报错。
+`malformed.jsonl` 与 `version_mismatch.jsonl` 是**故意坏掉**的样本，用来验证校验器真的会报错
+（`malformed.jsonl` 首行是合法 `init`、坏行在后面；`version_mismatch.jsonl` 故意写
+`engine_version = 99` 且 `map.map_gen_version` 与顶层不一致；不要「修好」它们）。
 
 用 Web UI 播放：`webui/index.html`，选择本地产出的 `replays/*.jsonl` 即可（`map_gen_version`
 不匹配时界面会告警）。
+
+### 工具校验口径补充（T4 修复同步）
+
+- `tools/validate_replay.py`：校验 `init`/`frame`/`end` 必填字段类型与范围，`init.seed` 可选；
+  `init.map.map_gen_version` 必须与顶层一致、`end.map_gen_version` 必须与 `init` 一致；
+  非法 UTF-8、非法 JSON、超长整数、非对象 JSON 行、不可哈希字段都收集为 ERROR，不再 traceback。
+- `tools/check_versions.py`：三件套要求 1..=u32::MAX 整数并排除布尔；校验 `matches.jsonl` 的
+  `map_gen_version` 与回放 `init.map.map_gen_version`（对照 manifest）；`manifest.config.replay_sample` 为 `none`/`0`
+  时接受无回放；回放首行/matches 非对象 JSON 记入问题而不崩溃。
+- `tools/analyze_ai.py`：同名 AI 多槽按槽位 `index` 计分/胜负；0 份回放输出全 0 统计；
+  非对象 JSON 行计入 `bad_lines` 跳过。
+- `tools/analyze_carrier.py`：跳过非对象行与非法帧元素；未知归属使用 `unknown`/`teamN` 键。
+- `tools/bench_ai.py`：示例不再使用不存在的 `--teams`（队伍数由 AI 名字个数推导）。
+- `tools/make_demo_replay.py`：炸弹击杀 `unit_died.by` 记录放置者单位 ID，kills 记给放置者队伍；
+  `samples/` 已重新生成（malformed/version_mismatch 仍为故意坏数据）。
 
 ## 怎么加一个新 AI
 
@@ -172,9 +192,17 @@ python3 tools/check_versions.py out/fixed_100                               # ma
 
 ```bash
 ./scripts/cargo test --workspace        # 单元测试 + 集成测试（mapgen/sim/ai/scoring/cli）
+python3 -m unittest discover -s tools/tests -p 'test_*.py' -v   # Python 工具回归（unittest）
+node webui/tests/node_tests.js          # Web UI 模块/桩回归（无需浏览器，不依赖 npm）
 tools/acceptance.sh                     # 五关验收（含真实批量对局、回放校验、版本一致性、Web 截图）
 tools/acceptance.sh 3                   # 只重跑某一关（复用 ARTIFACT_DIR 里的产物）
 ```
+
+验收第 5 关是 Web UI 的无头截图/断言，需要 `node` ≥ 22 和 **chromium**（可用
+`CHROME=/path/to/chrome` 指定）；当前环境未安装 chromium 时第 5 关无法执行，先跑第 1–4 关
+（依次运行 `tools/acceptance.sh 1`、`2`、`3`、`4`；脚本一次只接受一个关卡参数，
+第 3/4 关复用第 2 关产物），Web UI 逻辑回归用 `node webui/tests/node_tests.js` 兜底
+（它不能替代真实浏览器的点击/键盘/截图验收）。
 
 cli 侧的集成测试在 `crates/cli/tests/`：`seed_modes.rs`（三种种子模式，规则 §14-20）、
 `reproducibility.rs`（批量逐字节可复现，§14-21）、`smoke.rs`（100 局不 panic + 回放结构 +

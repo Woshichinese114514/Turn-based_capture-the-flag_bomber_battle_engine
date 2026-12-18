@@ -29,6 +29,8 @@
 ./scripts/cargo test -p cli --test smoke         # 单个集成测试文件
 ./scripts/cargo build --release -p cli           # 批量对局 / bench 前必做
 ./scripts/cargo run -p cli --release -- run --matches 100 --out out/foo
+python3 -m unittest discover -s tools/tests -p 'test_*.py' -v   # Python 工具回归
+node webui/tests/node_tests.js                  # Web UI 模块/桩回归（无需浏览器）
 ```
 
 - 批量跑几千局用 `--release`；`tools/bench_ai.py` 硬编码 `target/release/qfr`。
@@ -36,11 +38,13 @@
 - `tools/acceptance.sh` 是五关验收（测试 → 批量对局 → 回放校验 → 版本一致 → Web 截图）。
   `tools/acceptance.sh 3` 只重跑第 3 关并复用 `out/accept/` 产物（首次需先跑过第 2 关）。
 - 第 5 关需要 `node` ≥ 22 和 chromium；找不到浏览器时用 `CHROME=/path/to/chrome`。
-  环境里没装 chromium 时先只跑 1–4 关。
+  环境里没装 chromium 时先只跑 1–4 关（依次运行 `tools/acceptance.sh 1`…`4`，脚本一次只收一个关卡号），
+  并用 `node webui/tests/node_tests.js` 做 Web UI 模块回归；Node 桩测试不能替代真实浏览器验收。
 - 第 3 关把期望版本写死为 `--expect-engine 1 --expect-rules 2 --expect-map-gen 1`。
   改版本号时必须同步改 `tools/acceptance.sh`、`tools/make_demo_replay.py` 里的版本常量并重新生成
   `samples/`，否则验收会失败。
-- Python 工具（`tools/*.py`）只用标准库，直接 `python3` 跑，无需虚拟环境。
+- Python 工具（`tools/*.py`）只用标准库，直接 `python3` 跑，无需虚拟环境；工具回归在
+  `tools/tests/test_tools.py`，用上面的 unittest discover 命令。
 
 ## 架构边界（不要违反）
 
