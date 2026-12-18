@@ -4,8 +4,9 @@
 - 仓库：`/root/workspace/qfr`
 - 基线提交：`746f29a82849a07786315f0d67e7f594c0ca9ad8`（短 `746f29a`）
 - 修复提交（代码/测试/样例）：`af670f7265b64010d2af7c2fb94d7305d36ae6d8`（短 `af670f7`，本地提交，未 push）
-- T5 文档与报告：本文件 + 本次校对的 Markdown 文档（本地提交，未 push；只改 `.md`，未改任何源码/测试/配置/samples/脚本）
-- 范围：T1 代码审查（23 条）与 T2 攻击测试（22 条）→ T3 去重分级为 35 条统一 bug → T4 修复 U01–U34（34 条）→ T5 修复 U35（文档类 1 条）并编写本报告。
+- T5 文档与报告提交：`8bb2871338ee9e82737040f1860f49ba1295d18b`（短 `8bb2871`，本地提交，未 push；仅改 Markdown，未改任何源码/测试/配置/samples/脚本）
+- U35 源码标记收尾提交：`d0218a4ea3b4f2a8c3bfb1a44c59809e2d8675cb`（短 `d0218a4`，仅注释，本地提交，未 push；两处标记追加 `[已修复]` 并注明 T5 修订 `8bb2871`）
+- 范围：T1 代码审查（23 条）与 T2 攻击测试（22 条）→ T3 去重分级为 35 条统一 bug → T4 修复 U01–U34（34 条）→ T5 修复 U35（文档类 1 条）并编写本报告 → fixer 以 `d0218a4` 完成 U35 源码标记收尾。
 
 > 事实依据：`.tmp/qa/T3-summary.md`、`.tmp/qa/T4-fix.md`、修复后的源码/测试/samples，以及 T5 在 2026-12-18 的复核命令结果。T5 未修改业务代码或测试逻辑。
 
@@ -20,8 +21,9 @@
 | T4 修复 | U01–U34：34 条全部修复并补回归测试 |
 | T5 修复 | U35：1 条文档类 bug，已完成文档校对与修订 |
 | 遗留未修代码 bug | 0 条（代码类 U01–U34 全部修复） |
+| T1/T2 源码标记最终状态 | **47/47 全部带 `[已修复]`**（T4 追加 45 处；U35 的 2 处由 `d0218a4` 追加并注明 T5 修订 `8bb2871`） |
 
-T2 交付说明：attacker 写完全部报告和 22 处 `BUG-ATTACK-*` 注释标记后，子代理因账户配额（ACCOUNT_QUOTA/402）异常结束，未发送收尾消息；规划者已复核报告完整、22 处标记齐全、`git diff` 全为纯注释新增，确认 T2 交付完整。T4 报告记录了 47 处 T1/T2 标记，其中 U01–U34 对应的 45 处已追加 `[已修复]`。
+T2 交付说明：attacker 写完全部报告和 22 处 `BUG-ATTACK-*` 注释标记后，子代理因账户配额（ACCOUNT_QUOTA/402）异常结束，未发送收尾消息；规划者已复核报告完整、22 处标记齐全、`git diff` 全为纯注释新增，确认 T2 交付完整。T1/T2 共 47 处源码标记：T4 为 U01–U34 对应的 45 处追加 `[已修复]`；U35 对应的 `BUG-REVIEW-023` 与 `BUG-ATTACK-022` 由 fixer 在 `d0218a4` 追加 `[已修复]` 并注明 T5 文档修订提交 `8bb2871`，最终 47/47 全部带 `[已修复]`。
 
 ## 2. 严重级别、角色与流程
 
@@ -351,7 +353,7 @@ T2 交付说明：attacker 写完全部报告和 22 处 `BUG-ATTACK-*` 注释标
   - `docs/webui-spec.md` 与 `webui/README.md`：版本改 engine 1 / rules 2 / map_gen 1；按实际 `samples/malformed.jsonl`（首行合法 init）修正描述与旧自测记录；补充地图尺寸 1..65535/总格数 ≤1<<22 上限回退 15×15 与常量 `QFR.MAX_MAP_DIM`/`MAX_MAP_CELLS`、`__QFR_ERROR__`/errorBanner 行为、键盘表单豁免、未知事件原型键、`bomb_exploded` 半径裁剪、偶数尺寸中心 floor、`node webui/tests/node_tests.js` 测试命令及无 chromium 说明；修正 webui README 目录/§9 限制描述。
   - `README.md` 与 `AGENTS.md`：补充 Python unittest、WebUI Node 测试命令与第 5 关需 chromium（无浏览器先跑 1–4 关）说明；目录结构补充 `tools/tests/`、`webui/tests/`、`BUG_REPORT.md`；修正 samples 坏数据说明。
 - **测试/验证**：T5 只改 Markdown；grep 已清除旧版本常量、旧版本一致性说法、CLI 错误章节引用等过时表述；§8 示例用校验器实测 0 error / 0 warning；git diff 仅 Markdown；Python 14、Node、Rust 184 测试及验收 1–4 关复核通过。
-- **状态**：已修复（T5 文档）。代码内 `crates/protocol/src/versions.rs` 的 `BUG-REVIEW-023` 与 `tools/validate_replay.py` 的 `BUG-ATTACK-022` 标记按任务要求未动，留给规划者/fixer 后续补标 `[已修复]`。
+- **状态**：已修复（T5 文档提交 `8bb2871`）；源码内两处标记已由 `d0218a4` 追加 `[已修复]` 并注明 T5 修订，最终 47/47 全部带 `[已修复]`。
 
 ## 5. 回归与验收证据
 
@@ -370,7 +372,7 @@ T2 交付说明：attacker 写完全部报告和 22 处 `BUG-ATTACK-*` 注释标
 
 - **samples 重新生成**：T4 用 `tools/make_demo_replay.py` 重新生成 `samples/`，修复 U20 的炸弹击杀 `by` 归属并保持 malformed/version_mismatch 的故意坏数据性质；`demo_2p/demo_3p` 为合法样例，malformed/version_mismatch 为故意反例。
 - **版本与契约**：本次未升版本号（仍为 engine 1 / rules 2 / map_gen 1），未改回放 JSON 字段/事件标签；Rust release 构建成功（T4 日志）。
-- **提交与产物**：代码修复提交 `af670f7` 为本地提交，**未 push**；T5 的文档/报告提交亦为本地提交、未 push。`.tmp/`、`out/`、`target/` 产物未纳入提交；历史 `out/` 评测未触碰。
+- **提交与产物**：三笔本地提交均**未 push**：`af670f7`（代码修复+测试+样例，39 文件）、`8bb2871`（T5 文档+本报告，仅 Markdown，9 文件）、`d0218a4`（U35 两处源码标记收尾，仅注释，2 文件）。`.tmp/`、`out/`、`target/` 产物未纳入提交；历史 `out/` 评测未触碰。
 - **T5 复核日志**：`.tmp/qa/scribe/accept/logs/stage_{1,2,3,4}.log`（验收复核）及 `.tmp/qa/scribe/minimal.jsonl`（§8 示例验证用临时文件）。
 
 ## 6. 遗留风险与已知限制
@@ -380,7 +382,7 @@ T2 交付说明：attacker 写完全部报告和 22 处 `BUG-ATTACK-*` 注释标
 3. **新增错误类型**：`MapGenError::CenterUnplayable`（U07）与 `SimError::BadUnitsPerTeam`（U08）是新增公开错误变体；调用方若做穷举 match 需适配，文档已同步。8×8 3 队 wall=100 现在会挖出合法中心格；中心区被阵营/墙/虚空占满时明确报错而非生成无旗地图。
 4. **U31 行为与未来规则参数**：默认 `bomb_fuse=2` 下 AI 行为与修复前等价；未来若调大 fuse，AI 会保守地把全部可见炸弹纳入危险格（不再使用硬编码阈值 2）。
 5. **U32 仅注释**：`Rng::shuffle` 保留冻结公共 API 与行为，未被引擎调用；修正的只是文档，不改变炸弹结算顺序。
-6. **U35 相关源码标记**：`crates/protocol/src/versions.rs` 的 `BUG-REVIEW-023` 与 `tools/validate_replay.py` 的 `BUG-ATTACK-022` 未追加 `[已修复]`（T5 不改源码注释，按任务留给规划者/fixer 处理）。
+6. **U35 相关源码标记（已解决，不再遗留）**：`crates/protocol/src/versions.rs` 的 `BUG-REVIEW-023` 与 `tools/validate_replay.py` 的 `BUG-ATTACK-022` 已由 `d0218a4` 追加 `[已修复]` 并注明 T5 修订 `8bb2871`；当前 47/47 处标记全部带 `[已修复]`。
 7. **U29 历史产物**：只影响新生成的 manifest/seed_plan；旧输出目录中的历史 metadata 不会自动迁移。
 8. **U25 行为变化**：极端评分参数现在会被 CLI 在运行前拒绝（非零退出），这是为防止 `summary.json` 出现 `null` 的预期行为变化。
 9. **WebUI 历史自测记录**：`webui/README.md` 第 7 节 2025 年 Chromium 自测数据保留为历史记录，已标注本轮无 chromium 未重跑、malformed 旧记录与当前样例不符，以及截图可能早于 U20 的 samples 重新生成。
